@@ -503,6 +503,20 @@ To switch, change `provider`, put that provider's key in `/etc/sentrypi/secrets.
 
 The client settings were checked against TypeSafe's reference for the synchronous client, and the async client's against the `typesafe-sdk` 0.7.6 source: it takes the same `api_key`, `base_url`, `model`, `timeout` and `retry` settings. OpenRouter's base URL comes from its own guide for the TypeSafe SDK. Cloudflare Workers AI wraps the request in its own shape, so it would need a small adapter of its own and isn't in the setting.
 
+### Decision/SystemOne models (planned)
+
+Jev is one **decision/SystemOne model**: a model that answers a fixed set of questions about some facts with a probability for every option, rather than writing free text. Other such models exist, and SentryPi will later let you choose which one decides through config, the way you choose Jev's provider today. This is a planned direction, not built yet; phase one ships Jev only.
+
+On the name: the industry has largely settled on "decision models", while TypeSafe, which pioneered them, prefers "SystemOne models". This doc says "decision/SystemOne models" to cover both.
+
+**The seam that exists today.** The engine already reaches Jev through config and one small interface:
+
+- `make_jev()` in `jev.py` builds the client from the `[jev]` table: `provider` picks a `[jev.<name>]` table with its base URL, model and key variable. The end-to-end test's fake Jev (`e2e/fake_jev.py`) is just another table, `[jev.fake]`, so no code knows it's a test.
+- The decider depends only on the `Jev` protocol in `jev.py` (`ask(facts)` returning a `JevAnswer`, and `aclose()`), not on `typesafe-sdk` or any provider. The SDK and its response types stay inside `jev.py`, and `to_answer()` turns a response into a `JevAnswer`, the plain shape the thresholds read.
+- The cache, budget, circuit breaker, fail-open rules and the API around the model don't care which model answered.
+
+**How another model would slot in.** A new model is a new class behind that same protocol, plus a config setting that picks it, with the model's own provider tables beside Jev's. Its client turns its answers into the shape the thresholds read, so the decider, the cache, the API and the enforcers stay unchanged. Some names still say Jev (the `[jev]` table, the `Jev` protocol, `JevAnswer`, the `jev:` log tags), and choosing a model may mean giving them neutral names; that, the config shape and how thresholds differ per model are decided when this is built.
+
 ### Packaging and deployment on the Pi
 
 Raspberry Pi OS ships an older Python (3.11 on Bookworm, 3.13 on Trixie), and the system Python should stay untouched. uv installs a standalone Python 3.14 and the locked dependencies into `/opt/sentrypi`. This needs the 64-bit edition of Raspberry Pi OS.
