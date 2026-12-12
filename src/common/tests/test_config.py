@@ -63,3 +63,33 @@ def test_load_reads_toml(tmp_path):
 def test_load_missing_file(tmp_path):
     with pytest.raises(ConfigError, match="can't read"):
         config.load(tmp_path / "missing.toml")
+
+
+def mock_getaddrinfo(addresses):
+    def getaddrinfo(host, port, *args, **kwargs):
+        return [(0, 0, 0, "", (a, 0)) for a in addresses]
+
+    return getaddrinfo
+
+
+@pytest.mark.parametrize("api", ["127.0.0.1:8080", "[::1]:8080", "localhost:8080"])
+def test_api_on_loopback_is_accepted(api, monkeypatch):
+    monkeypatch.setattr(config.socket, "getaddrinfo", mock_getaddrinfo(["127.0.0.1", "::1"]))
+    assert parse({"listen": {"api": api}}).listen.api == api
+
+
+@pytest.mark.parametrize("api", ["0.0.0.0:8080", "[::]:8080", "192.168.1.10:8080", "sentrypi.local:8080"])
+def test_api_off_loopback_is_rejected(api, monkeypatch):
+    monkeypatch.setattr(config.socket, "getaddrinfo", mock_getaddrinfo(["192.168.1.10"]))
+    with pytest.raises(ConfigError, match="loopback"):
+        parse({"listen": {"api": api}})
+
+
+def test_localhost_resolving_to_a_lan_address_is_rejected(monkeypatch):
+    monkeypatch.setattr(config.socket, "getaddrinfo", mock_getaddrinfo(["127.0.0.1", "192.168.1.10"]))
+    with pytest.raises(ConfigError, match="loopback"):
+        parse({"listen": {"api": "localhost:8080"}})
+
+
+def test_block_page_may_listen_on_the_lan():
+    assert parse({"listen": {"block_page": "192.168.1.10:8080"}}).listen.block_page == "192.168.1.10:8080"

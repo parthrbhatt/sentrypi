@@ -311,7 +311,7 @@ Starlette with uvicorn and httpx would also work, but that's three packages and 
 | `GET /healthz` | systemd, monitoring | Says whether the engine is up and whether the circuit breaker is open |
 | `GET /metrics` | Prometheus, or curl | Decisions by source, cache hit rate, Jev latency, fail-open count |
 
-The engine listens on 127.0.0.1:8080 for `/v1/*` and on the Pi's LAN address only for `/blocked/*`.
+The engine listens on 127.0.0.1:8080 for `/v1/*` and on the Pi's LAN address only for `/blocked/*`. The API address, `[listen] api`, is checked when the config loads: it must be a loopback address (127.0.0.0/8 or ::1), or `localhost` if every address that name resolves to is loopback. Anything else, including 0.0.0.0, :: and LAN addresses, is a config error and the engine refuses to start, so the API can only ever be reached from the Pi itself. The block page address, `[listen] block_page`, isn't checked this way, because it must stay reachable from the LAN.
 
 ```json
 {
