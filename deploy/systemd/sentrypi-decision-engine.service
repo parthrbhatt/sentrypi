@@ -1,0 +1,24 @@
+# /etc/systemd/system/sentrypi-decision-engine.service
+[Unit]
+Description=SentryPi decision engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sentrypi
+ExecStart=/opt/sentrypi/.venv/bin/sentrypi-decision-engine serve --config /etc/sentrypi/config.toml
+# the chosen provider's API key, mode 600
+EnvironmentFile=/etc/sentrypi/secrets.env
+Restart=always
+RestartSec=2
+MemoryMax=200M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+# /var/lib/sentrypi: saved cache
+StateDirectory=sentrypi
+# /var/log/sentrypi: decisions.jsonl
+LogsDirectory=sentrypi
+
+[Install]
+WantedBy=multi-user.target

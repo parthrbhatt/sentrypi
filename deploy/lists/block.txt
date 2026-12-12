@@ -1,0 +1,4 @@
+# /etc/sentrypi/lists/block.txt
+# Domains that are always blocked, unless allow.txt lists them.
+# One per line; a domain covers all its subdomains. Run `sudo sentrypi-hagezi-normal-updater` after editing.
+# example.net

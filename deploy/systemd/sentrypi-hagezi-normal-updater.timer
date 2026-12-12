@@ -1,0 +1,11 @@
+# /etc/systemd/system/sentrypi-hagezi-normal-updater.timer
+[Unit]
+Description=Rebuild SentryPi's lists daily
+
+[Timer]
+OnCalendar=*-*-* 04:00
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

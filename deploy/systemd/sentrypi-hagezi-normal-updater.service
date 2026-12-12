@@ -1,0 +1,10 @@
+# /etc/systemd/system/sentrypi-hagezi-normal-updater.service
+[Unit]
+Description=Build SentryPi's lists for Squid and reload it
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# runs as root: it reloads Squid
+ExecStart=/opt/sentrypi/.venv/bin/sentrypi-hagezi-normal-updater --config /etc/sentrypi/config.toml

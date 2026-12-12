@@ -1,0 +1,4 @@
+# /etc/sentrypi/lists/allow.txt
+# Domains that are always allowed. They beat your blocklist, the feed and Jev.
+# One per line; a domain covers all its subdomains. Run `sudo sentrypi-hagezi-normal-updater` after editing.
+# example.com
