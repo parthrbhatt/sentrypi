@@ -1,0 +1,21 @@
+[project]
+name = "sentrypi-common"
+version = "0.1.0"
+description = "Code shared by SentryPi's projects: the config file and host name cleaning"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "idna",
+    "publicsuffixlist",
+]
+
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+# The code sits directly in this folder, with no package folder inside it. These lines
+# install the folder's .py files as the `sentrypi_common` package. Only those files are
+# installed: tests/, pyproject.toml and anything else in the folder stay out.
+[tool.setuptools]
+packages = ["sentrypi_common"]
+package-dir = { sentrypi_common = "." }
+include-package-data = false

@@ -2,9 +2,9 @@
 
 This is the source of truth for what SentryPi is and how phase one works. It started as Parth's design doc of 11 and 12 December 2026 and moved into the repo so every agent and contributor sees the whole picture. If you change how SentryPi works, update this file in the same pull request.
 
-Changes since the original doc: the `gateway`/`gatewayd` names became `sentrypi` (one `sentrypi` command with `serve`, `helper` and `lists`, and paths under `/opt/sentrypi`, `/etc/sentrypi`, `/var/lib/sentrypi` and `/var/log/sentrypi`); comments in the Squid config and systemd units moved onto their own lines, because neither format allows a comment at the end of a line; and the async TypeSafe client's settings were checked against the `typesafe-sdk` 0.7.6 source.
+Changes since the original doc: the `gateway`/`gatewayd` names became `sentrypi`, with the code split into separate projects (the decision engine, the Squid enforcer and the HaGeZi Normal updater job, each with its own command, plus shared code; see Code layout below), and paths under `/opt/sentrypi`, `/etc/sentrypi`, `/var/lib/sentrypi` and `/var/log/sentrypi`; comments in the Squid config and systemd units moved onto their own lines, because neither format allows a comment at the end of a line; and the async TypeSafe client's settings were checked against the `typesafe-sdk` 0.7.6 source.
 
-Phase one is a Raspberry Pi running Squid as an explicit forward proxy that blocks known ad, tracker and malware domains from lists, and asks a small local decision service, backed by Jev, about every other domain. It decides on the domain only, never decrypts HTTPS, and fails open: if the decision service or Jev is slow or down, traffic goes through.
+Phase one is a Raspberry Pi running Squid as an explicit forward proxy that blocks known ad, tracker and malware domains from lists, and asks a small local decision engine, backed by Jev, about every other domain. It decides on the domain only, never decrypts HTTPS, and fails open: if the decision engine or Jev is slow or down, traffic goes through.
 
 ## Overview
 
@@ -29,18 +29,18 @@ Phase one is a Raspberry Pi running Squid as an explicit forward proxy that bloc
 ```mermaid
 flowchart LR
     D[Devices on the LAN] -->|proxy :3128| S[Squid<br/>allow list, own blocklist,<br/>HaGeZi Normal]
-    S -->|unlisted domain| H[sentrypi helper]
-    H -->|GET /v1/decide| SVC[sentrypi serve<br/>decision service + cache]
+    S -->|unlisted domain| H[sentrypi-squid-enforcer]
+    H -->|GET /v1/decide| SVC[sentrypi-decision-engine<br/>decision engine + cache]
     SVC -->|new domain only| J[(Jev via OpenRouter)]
     S -->|allowed| W[Websites]
     S -.->|blocked plain HTTP: redirect| B[Block page on the Pi :8080]
 ```
 
-A device sends every request to Squid, which checks its allow list and blocklists first. Only a domain no list covers goes to the helper, which asks the decision service; the service answers from its cache and calls Jev only for a domain it hasn't seen. Allowed requests go straight out to the website. A blocked plain-HTTP request is redirected to the service's block page (dashed line).
+A device sends every request to Squid, which checks its allow list and blocklists first. Only a domain no list covers goes to the helper, which asks the decision engine; the engine answers from its cache and calls Jev only for a domain it hasn't seen. Allowed requests go straight out to the website. A blocked plain-HTTP request is redirected to the engine's block page (dashed line).
 
 ## Deployment models
 
-The decision service doesn't care how traffic reaches it, so each deployment model is a different front end on the same service. Phase one builds the explicit proxy only; the rest are listed so the API isn't designed into a corner.
+The decision engine doesn't care how traffic reaches it, so each deployment model is a different enforcer on the same engine. Phase one builds the explicit proxy only; the rest are listed so the API isn't designed into a corner.
 
 | Feature | Explicit proxy (phase one) | Transparent proxy on a router | DNS steering | WireGuard to the Pi |
 |---|---|---|---|---|
@@ -77,13 +77,13 @@ acl CONNECT method CONNECT
 acl private_dst dst 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.0/8
 acl private_dst dst 169.254.0.0/16 100.64.0.0/10 ::1 fc00::/7 fe80::/10
 
-# ---- SentryPi's own block page, served by the decision service on the Pi
+# ---- SentryPi's own block page, served by the decision engine on the Pi
 # 192.168.4.2 is the Pi's LAN address: change it to yours
 acl sentrypi_ui dst 192.168.4.2
 acl sentrypi_ui_port port 8080
 
 # ---- Blocklists, enforced by Squid before the AI check
-# Built by `sentrypi lists` from /etc/sentrypi/lists/; never edit these by hand.
+# Built by `sentrypi-hagezi-normal-updater` from /etc/sentrypi/lists/; never edit these by hand.
 # A leading dot matches the domain and every subdomain. -n: no reverse DNS for IP addresses.
 acl my_allow   dstdomain -n "/etc/squid/sentrypi/allow.squid"
 acl my_block   dstdomain -n "/etc/squid/sentrypi/block.squid"
@@ -93,7 +93,7 @@ acl feed_block dstdomain -n "/etc/squid/sentrypi/feed.squid"
 external_acl_type ai_gate ttl=600 negative_ttl=30 grace=50 \
     children-max=2 children-startup=1 children-idle=1 \
     concurrency=64 queue-size=256 cache=8192 \
-    %>rd /opt/sentrypi/.venv/bin/sentrypi helper --service http://127.0.0.1:8080
+    %>rd /opt/sentrypi/.venv/bin/sentrypi-squid-enforcer --service http://127.0.0.1:8080
 acl ai_blocked external ai_gate
 
 # ---- Access rules, first match wins
@@ -143,8 +143,8 @@ coredump_dir /var/spool/squid
 - **LAN only:** `deny !localnet` comes before the AI rule, so strangers can't use the proxy and can't run up Jev calls. 192.168.4.0/22 is the Eero default and the Pi address 192.168.4.2 is a placeholder; give the Pi a reserved address in the Eero app.
 - **Safe ports and CONNECT to 443 only:** stops the proxy being used to tunnel SSH, SMTP or anything else.
 - **No CONNECT or HTTP to private addresses:** stops a web page, or a compromised device, using the Pi to reach the Eero's admin page or other home devices. The one exception is SentryPi's own block page on port 8080.
-- **%>rd:** the request's domain. For CONNECT it is the host in `CONNECT host:443`; for plain HTTP it is the host in the URL. It replaces the older `%DST` code, which still works in some versions but is deprecated. A client that connects by IP address sends an IP, which the decision service handles as its own case.
-- **ttl and negative_ttl:** Squid's own cache is the second layer. Blocks (OK) are kept 10 minutes. Allows (ERR) are kept only 30 seconds, because a fail-open answer is also an ERR and shouldn't stick. The real cache, with longer TTLs, lives in the decision service.
+- **%>rd:** the request's domain. For CONNECT it is the host in `CONNECT host:443`; for plain HTTP it is the host in the URL. It replaces the older `%DST` code, which still works in some versions but is deprecated. A client that connects by IP address sends an IP, which the decision engine handles as its own case.
+- **ttl and negative_ttl:** Squid's own cache is the second layer. Blocks (OK) are kept 10 minutes. Allows (ERR) are kept only 30 seconds, because a fail-open answer is also an ERR and shouldn't stick. The real cache, with longer TTLs, lives in the decision engine.
 - **grace=50:** when a cached answer is past half its life, Squid answers from cache and refreshes in the background.
 - **concurrency=64 with two children:** one helper process handles many lookups at once, so a slow Jev call never holds up other sites. `queue-size=256` leaves room for bursts; if the queue ever overflows, Squid skips the ACL and the request is allowed.
 - **deny_info:** blocked plain-HTTP requests are redirected to a page on the Pi that says why. Blocked HTTPS requests just fail, because browsers refuse to show a proxy's page for CONNECT; Chrome shows ERR_TUNNEL_CONNECTION_FAILED.
@@ -156,7 +156,7 @@ Two things to confirm on the real Pi: that `%>rd` gives the bare host for CONNEC
 
 ### Blocklists in Squid
 
-Known domains are blocked by Squid itself, ahead of the AI check, so they cost no helper call, no Jev call and keep working when the decision service is down. Ads and tracking are blocked this way, using a public list, with Jev as a second net for ad domains the list misses.
+Known domains are blocked by Squid itself, ahead of the AI check, so they cost no helper call, no Jev call and keep working when the decision engine is down. Ads and tracking are blocked this way, using a public list, with Jev as a second net for ad domains the list misses.
 
 | Squid ACL | Source file in `/etc/sentrypi/lists/` | What it holds |
 |---|---|---|
@@ -168,7 +168,7 @@ Known domains are blocked by Squid itself, ahead of the AI check, so they cost n
 
 **The one trap: overlapping entries stop Squid.** If one file holds both `.example.com` and `.ads.example.com`, Squid 3.5 through 6.x refuses to start ("is a subdomain of", then FATAL). Squid's developers fixed this only in the version 7 code. So Squid never reads the raw files; a small script builds clean ones.
 
-**The list builder** (`sentrypi lists`, run daily by a systemd timer and by hand after editing your files):
+**The list builder** (`sentrypi-hagezi-normal-updater`, run daily by a systemd timer and by hand after editing your files):
 
 1. Download the feed over HTTPS to a temporary file.
 2. Reject the download if it's suspiciously small or large (fewer than 50,000 or more than 500,000 lines) or has lines that aren't valid domain names; keep yesterday's file in that case.
@@ -193,7 +193,7 @@ Start with Normal: it blocks ads and tracking plus known-bad domains, with fewer
 
 ## Helper protocol
 
-The helper is a thin adapter: it turns Squid's line protocol into an HTTP call to the decision service and always answers, within 1.5 seconds, with either OK (block) or ERR (allow). It holds no policy and no cache of its own.
+The helper is a thin adapter: it turns Squid's line protocol into an HTTP call to the decision engine and always answers, within 1.5 seconds, with either OK (block) or ERR (allow). It holds no policy and no cache of its own.
 
 **What Squid sends and expects**, per Squid's [external_acl_type documentation](https://kinkie.github.io/squid-cfgman.github.io/v7/external_acl_type.html):
 
@@ -209,8 +209,8 @@ The helper is a thin adapter: it turns Squid's line protocol into an HTTP call t
 
 | Result | Meaning to Squid | When the helper sends it |
 |---|---|---|
-| OK | `ai_blocked` matches, so the request is denied | The decision service said block |
-| ERR | `ai_blocked` doesn't match, so the request is allowed | The service said allow, or anything went wrong (timeout, service down, bad reply) |
+| OK | `ai_blocked` matches, so the request is denied | The decision engine said block |
+| ERR | `ai_blocked` doesn't match, so the request is allowed | The engine said allow, or anything went wrong (timeout, service down, bad reply) |
 | BH | Helper failure | Never. Squid 4 and 5 retry BH answers, and older releases could crash after too many retries, so failure is reported as ERR plus a `log=failopen:...` tag instead |
 
 `log=` ends up in the access log as `%ea`; `message=` is available to error pages as `%o`. Values must be URL-escaped or quoted.
@@ -224,7 +224,7 @@ The helper is a thin adapter: it turns Squid's line protocol into an HTTP call t
 5. On timeout, connection refused or a malformed reply, write `<id> ERR log=failopen:<reason>`.
 6. On stdin EOF, exit; Squid restarts helpers itself.
 
-Squid passes only the domain (`%>rd`), not the client address. Adding `%>a` would let the service decide per device, but it also makes Squid cache per device, so it waits for phase two.
+Squid passes only the domain (`%>rd`), not the client address. Adding `%>a` would let the engine decide per device, but it also makes Squid cache per device, so it waits for phase two.
 
 **Sketch in Python**
 
@@ -263,33 +263,34 @@ async def main(service: str) -> None:
             t.add_done_callback(tasks.discard)
 ```
 
-## Decision service
+## Decision engine
 
-The decision service, `sentrypi serve`, is one Python 3.14 program on the Pi that answers "allow or block this domain?" for every domain Squid's lists don't cover: from its cache, then Jev, and answers allow whenever Jev can't reply in time. Every front end (Squid now, DNS or WireGuard later) calls the same API, so the cache and the logs are shared.
+The decision engine, `sentrypi-decision-engine serve`, is one Python 3.14 program on the Pi that answers "allow or block this domain?" for every domain Squid's lists don't cover: from its cache, then Jev, and answers allow whenever Jev can't reply in time. Every enforcer (Squid now, DNS or WireGuard later) calls the same API, so the cache and the logs are shared.
 
 ### Language and libraries: Python 3.14
 
-The decision service, the helper and the list builder are all Python 3.14. The work is waiting on the network, not computing, so one asyncio event loop handles every helper request and every in-flight Jev call, and the Pi's CPU is never the limit at home traffic levels. The standard build is the right one; the free-threaded build adds nothing when everything runs on one event loop.
+The decision engine, the helper and the list builder are all Python 3.14. The work is waiting on the network, not computing, so one asyncio event loop handles every helper request and every in-flight Jev call, and the Pi's CPU is never the limit at home traffic levels. The standard build is the right one; the free-threaded build adds nothing when everything runs on one event loop.
 
 | Package | Used for | Why this one |
 |---|---|---|
-| aiohttp | HTTP server, and the helper's client | One package covers both, it's built on asyncio, and it ships prebuilt wheels for Python 3.14 on 64-bit Arm, so nothing compiles on the Pi |
-| typesafe-sdk | Jev calls, to any provider | TypeSafe's own client, so the provider is one setting. It's pure Python, and its one compiled dependency, pydantic-core, has Python 3.14 wheels for 64-bit Arm. It brings pydantic and its own HTTP library, an estimated 10 to 20 MB more for the service |
+| aiohttp | The decision engine's HTTP server | It's built on asyncio, and it ships prebuilt wheels for Python 3.14 on 64-bit Arm, so nothing compiles on the Pi |
+| typesafe-sdk | Jev calls, to any provider | TypeSafe's own client, so the provider is one setting. It's pure Python, and its one compiled dependency, pydantic-core, has Python 3.14 wheels for 64-bit Arm. It brings pydantic and its own HTTP library, an estimated 10 to 20 MB more for the engine |
 | dnspython | CNAME chain for the Jev facts | Async DNS queries; the standard library can't read CNAME records |
 | publicsuffixlist | Registrable domain (eTLD+1) | Bundles the public suffix list, so nothing is fetched at startup |
 | idna | Punycode | Follows the current IDNA rules; Python's built-in codec implements the older 2003 rules |
-| Standard library | Cache (`OrderedDict`), cache file (`sqlite3`), config (`tomllib`), logs (`json`) | No further dependencies |
+| click | Every command's options and help text | Commands document themselves; it's small and pure Python, so the Squid helper can load it quickly |
+| Standard library | The Squid helper's HTTP client (asyncio streams), cache (`OrderedDict`), cache file (`sqlite3`), config (`tomllib`), logs (`json`) | No further dependencies |
 
 Starlette with uvicorn and httpx would also work, but that's three packages and more memory for the same job.
 
-**Memory.** These are estimates I couldn't confirm against a published Pi measurement: about 30 to 50 MB for the service and 20 to 30 MB for each helper process, roughly twice what Go would use. With two helpers that's about 100 MB, which a 1 GB Pi handles beside Squid. The test plan measures the real figure, and the helper can drop to one process (`children-max=1`) if memory is tight.
+**Memory.** These are estimates I couldn't confirm against a published Pi measurement: about 30 to 50 MB for the engine, roughly twice what Go would use, and less for each helper process, which loads only the standard library and click. With two helpers that's under 100 MB, which a 1 GB Pi handles beside Squid. The test plan measures the real figure, and the helper can drop to one process (`children-max=1`) if memory is tight.
 
-**Latency.** A cache hit through the localhost hop takes a few milliseconds in Python rather than well under one, which is invisible next to page loads; Squid's own cache answers repeat visits without asking at all. The 800 ms Jev budget and the helper's 1.5 second deadline stay the same. A Python helper takes a moment to start because of its imports, and Squid restarts helpers at each daily list reload, so a handful of lookups wait that long once a day.
+**Latency.** A cache hit through the localhost hop takes a few milliseconds in Python rather than well under one, which is invisible next to page loads; Squid's own cache answers repeat visits without asking at all. The 800 ms Jev budget and the helper's 1.5 second deadline stay the same. A Python helper takes a moment to start, which is why it imports so little, and Squid restarts helpers at each daily list reload, so a handful of lookups wait that long once a day.
 
 ### How a domain is decided
 
 1. **Normalise:** lowercase, strip the port and trailing dot, convert to punycode, and work out the registrable domain (eTLD+1) from the public suffix list. A bare IP address gets its own policy, allow and tag `ip-literal` in phase one.
-2. **Lists:** Squid enforces your allow list, your blocklist and the ad and tracker feed before it asks the helper, so in phase one the service never sees a listed domain. It loads the same built files only for front ends that have no lists of their own, such as a DNS front end in phase two. Entries match the domain and all its subdomains, so `example.com` covers `cdn.example.com`. Lists never call Jev.
+2. **Lists:** Squid enforces your allow list, your blocklist and the ad and tracker feed before it asks the helper, so in phase one the engine never sees a listed domain. It loads the same built files only for enforcers that have no lists of their own, such as a DNS enforcer in phase two. Entries match the domain and all its subdomains, so `example.com` covers `cdn.example.com`. Lists never call Jev.
 3. **Cache:** an in-memory LRU keyed by full host name. A hit answers in microseconds.
 4. **Jev:** on a miss, one call per domain; concurrent requests for the same domain wait on the same asyncio task instead of each calling Jev. The answer gets an 800 ms budget.
 5. **Fail open:** on timeout, error or an unreadable answer, reply allow with tag `failopen:<reason>`, cache that for 30 seconds only, and let the Jev call carry on for up to 3 seconds, so a late answer still reaches the cache for the next visit.
@@ -302,10 +303,10 @@ Starlette with uvicorn and httpx would also work, but that's three packages and 
 | `GET /v1/decide?domain=…` | Helper (loopback only) | Returns the decision as JSON, example below |
 | `GET /blocked/list?d=…` and `GET /blocked/ai?d=…` | Browsers on the LAN, via Squid's redirect | A plain block page with the domain, the reason and how to ask for it to be unblocked; it has no unblock button |
 | `POST /v1/forget?domain=…` | You, on the Pi (loopback only) | Clears the cached decision for a domain, so Jev is asked again |
-| `GET /healthz` | systemd, monitoring | Says whether the service is up and whether the circuit breaker is open |
+| `GET /healthz` | systemd, monitoring | Says whether the engine is up and whether the circuit breaker is open |
 | `GET /metrics` | Prometheus, or curl | Decisions by source, cache hit rate, Jev latency, fail-open count |
 
-The service listens on 127.0.0.1:8080 for `/v1/*` and on the Pi's LAN address only for `/blocked/*`.
+The engine listens on 127.0.0.1:8080 for `/v1/*` and on the Pi's LAN address only for `/blocked/*`.
 
 ```json
 {
@@ -332,7 +333,7 @@ The cache holds up to 50,000 entries in memory (a few megabytes) and is saved to
 
 ### Jev request
 
-Phase one sends Jev only what's free to know without decrypting anything: the host name, its registrable domain and TLD, and the CNAME chain from a DNS lookup the service does itself. The household's policy goes into the instructions, so it can be changed in config without new code.
+Phase one sends Jev only what's free to know without decrypting anything: the host name, its registrable domain and TLD, and the CNAME chain from a DNS lookup the engine does itself. The household's policy goes into the instructions, so it can be changed in config without new code.
 
 Three questions are asked in one call:
 
@@ -340,7 +341,7 @@ Three questions are asked in one call:
 - **risk** (`score`): how likely it is to be malicious, from 0 (well-known and benign) to 3 (likely malware or phishing).
 - **block** (`noul`): whether this household's policy says to block it.
 
-This is TypeSafe's request shape, which every provider in the Jev provider setting below accepts at `<base URL>/v1/systemone`. The service sends it through TypeSafe's Python SDK; the model shown is OpenRouter's name for Jev.
+This is TypeSafe's request shape, which every provider in the Jev provider setting below accepts at `<base URL>/v1/systemone`. The engine sends it through TypeSafe's Python SDK; the model shown is OpenRouter's name for Jev.
 
 ```json
 {
@@ -412,7 +413,7 @@ async def decide(self, host: str) -> Decision:
         h = normalise(host)
     except ValueError:
         return allow("failopen:badhost", ttl=30)
-    if d := self.lists.match(h):        # front ends without their own lists
+    if d := self.lists.match(h):        # enforcers without their own lists
         return d
     if d := self.cache.get(h):
         return d
@@ -447,7 +448,7 @@ async def ask_and_store(self, h: str) -> Decision:
 
 ### Jev provider setting
 
-The service calls Jev through TypeSafe's own Python SDK (`typesafe-sdk`), whose client takes a base URL. Vercel's AI Gateway and OpenRouter both accept TypeSafe's request at their own address, so changing provider means changing `config.toml` and the API key, with no code change.
+The engine calls Jev through TypeSafe's own Python SDK (`typesafe-sdk`), whose client takes a base URL. Vercel's AI Gateway and OpenRouter both accept TypeSafe's request at their own address, so changing provider means changing `config.toml` and the API key, with no code change.
 
 | Provider | Base URL | Model | Key variable | Notes |
 |---|---|---|---|---|
@@ -492,13 +493,13 @@ def make_jev_client(cfg: dict) -> AsyncTypeSafeClient:
         base_url=p["base_url"] or None,
         model=p["model"] or None,
         timeout=cfg["jev"]["timeout"],
-        retry=RetryPolicy(max_retries=0),  # the service has its own budget and breaker
+        retry=RetryPolicy(max_retries=0),  # the engine has its own budget and breaker
     )
 
 # in JevClient.ask(): await client.system_one(state=facts, questions=QUESTIONS)
 ```
 
-To switch, change `provider`, put that provider's key in `/etc/sentrypi/secrets.env` and run `sudo systemctl restart sentrypi`. The saved cache survives the restart, so domains already decided aren't asked again. Every decision log line records the provider and the model that answered, so providers can be compared later. Retries are off because a retry would land after the 0.8 second budget; the circuit breaker covers a provider that is down.
+To switch, change `provider`, put that provider's key in `/etc/sentrypi/secrets.env` and run `sudo systemctl restart sentrypi-decision-engine`. The saved cache survives the restart, so domains already decided aren't asked again. Every decision log line records the provider and the model that answered, so providers can be compared later. Retries are off because a retry would land after the 0.8 second budget; the circuit breaker covers a provider that is down.
 
 The client settings were checked against TypeSafe's reference for the synchronous client, and the async client's against the `typesafe-sdk` 0.7.6 source: it takes the same `api_key`, `base_url`, `model`, `timeout` and `retry` settings. OpenRouter's base URL comes from its own guide for the TypeSafe SDK. Cloudflare Workers AI wraps the request in its own shape, so it would need a small adapter of its own and isn't in the setting.
 
@@ -506,40 +507,42 @@ The client settings were checked against TypeSafe's reference for the synchronou
 
 Raspberry Pi OS ships an older Python (3.11 on Bookworm, 3.13 on Trixie), and the system Python should stay untouched. uv installs a standalone Python 3.14 and the locked dependencies into `/opt/sentrypi`. This needs the 64-bit edition of Raspberry Pi OS.
 
-```toml
-# /opt/sentrypi/pyproject.toml (uv.lock beside it pins exact versions)
-[project]
-name = "sentrypi"
-version = "0.1.0"
-requires-python = ">=3.14,<3.15"
-dependencies = ["aiohttp>=3.14", "typesafe-sdk>=0.7.6", "dnspython>=2.7", "publicsuffixlist", "idna"]
+### Code layout
 
-[project.scripts]
-sentrypi = "sentrypi.cli:main"
-```
+The repo is a uv workspace: each folder under `src/` is its own Python project, with its own `pyproject.toml`, dependencies and command. The code sits directly in each folder, and setuptools installs it under the project's import name, such as `sentrypi_common`, leaving the tests out. One `uv.lock` pins them all, and on the Pi uv installs them into one `.venv`.
+
+| Folder | Project and command | What it is | Depends on |
+|---|---|---|---|
+| `src/common` | `sentrypi-common` (no command) | The config file and host name cleaning | idna, publicsuffixlist |
+| `src/decision-engine` | `sentrypi-decision-engine` | The decision engine: domain in, verdict out | sentrypi-common, aiohttp, click, dnspython, typesafe-sdk |
+| `src/enforcers/squid` | `sentrypi-squid-enforcer` | The Squid external ACL helper | click |
+| `src/jobs/hagezi-normal-updater` | `sentrypi-hagezi-normal-updater` | The daily list builder for Squid | sentrypi-common, click |
+
+The decision engine and the enforcers never import each other; they meet only over the HTTP API, so a new enforcer (DNS, WireGuard) is a new folder under `src/enforcers/` that leaves the engine untouched. Projects import shared code only as the installed `sentrypi-common` package they declare, never by file path. A new scheduled job gets its own folder under `src/jobs/`.
 
 ```bash
 # one-time setup, after installing uv and copying the project to /opt/sentrypi
 sudo useradd --system --home /opt/sentrypi --shell /usr/sbin/nologin sentrypi
-# shared, not in a home directory
-export UV_PYTHON_INSTALL_DIR=/opt/sentrypi/python
-sudo -E uv python install 3.14
-sudo -E uv sync --project /opt/sentrypi --frozen --no-dev --python 3.14
-sudo ln -s /opt/sentrypi/.venv/bin/sentrypi /usr/local/bin/sentrypi
+# Python goes in /opt/sentrypi/python: shared, not in a home directory
+sudo env UV_PYTHON_INSTALL_DIR=/opt/sentrypi/python uv python install 3.14
+sudo env UV_PYTHON_INSTALL_DIR=/opt/sentrypi/python uv sync --project /opt/sentrypi --frozen --no-dev --all-packages --python 3.14
+for cmd in sentrypi-decision-engine sentrypi-squid-enforcer sentrypi-hagezi-normal-updater; do
+  sudo ln -sf /opt/sentrypi/.venv/bin/$cmd /usr/local/bin/$cmd
+done
 ```
 
-Squid starts the helper itself as its own user (`proxy` on Debian), so `/opt/sentrypi` must be readable by everyone. The helper needs no secrets: only the service talks to Jev.
+Squid starts the helper itself as its own user (`proxy` on Debian), so `/opt/sentrypi` must be readable by everyone. The helper needs no secrets: only the decision engine talks to Jev.
 
 ```ini
-# /etc/systemd/system/sentrypi.service
+# /etc/systemd/system/sentrypi-decision-engine.service
 [Unit]
-Description=SentryPi decision service
+Description=SentryPi decision engine
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 User=sentrypi
-ExecStart=/opt/sentrypi/.venv/bin/sentrypi serve --config /etc/sentrypi/config.toml
+ExecStart=/opt/sentrypi/.venv/bin/sentrypi-decision-engine serve --config /etc/sentrypi/config.toml
 # the chosen provider's API key, mode 600
 EnvironmentFile=/etc/sentrypi/secrets.env
 Restart=always
@@ -558,13 +561,13 @@ WantedBy=multi-user.target
 ```
 
 ```ini
-# /etc/systemd/system/sentrypi-lists.service
+# /etc/systemd/system/sentrypi-hagezi-normal-updater.service
 [Service]
 Type=oneshot
 # runs as root: it reloads Squid
-ExecStart=/opt/sentrypi/.venv/bin/sentrypi lists --config /etc/sentrypi/config.toml
+ExecStart=/opt/sentrypi/.venv/bin/sentrypi-hagezi-normal-updater --config /etc/sentrypi/config.toml
 
-# /etc/systemd/system/sentrypi-lists.timer
+# /etc/systemd/system/sentrypi-hagezi-normal-updater.timer
 [Timer]
 OnCalendar=*-*-* 04:00
 RandomizedDelaySec=30m
@@ -574,7 +577,7 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-Upgrading is `uv sync --frozen` against a new `uv.lock`, then `systemctl restart sentrypi` and `squid -k reconfigure` so the helpers pick up the new code.
+Upgrading is `uv sync --frozen --all-packages` against a new `uv.lock`, then `systemctl restart sentrypi-decision-engine` and `squid -k reconfigure` so the helpers pick up the new code.
 
 ### What to log
 
@@ -594,7 +597,7 @@ The test plan proves three things in order: Squid's rules work, the AI decision 
 ```bash
 sudo squid -k parse                       # config syntax
 printf '0 example.com\n1 known-bad.example\n' | \
-  /opt/sentrypi/.venv/bin/sentrypi helper --service http://127.0.0.1:8080
+  /opt/sentrypi/.venv/bin/sentrypi-squid-enforcer --service http://127.0.0.1:8080
 # expect: "0 ERR log=..." and "1 OK log=..." in either order
 ```
 
@@ -614,14 +617,14 @@ After each, `tail /var/log/squid/access.log` should show the domain and the tag.
 **Blocklist checks**
 
 - `curl -x http://192.168.4.2:3128 -sI https://doubleclick.net` and `https://ad.doubleclick.net` both fail with 403 once the feed is loaded, which confirms the leading-dot subdomain match for CONNECT. The log tag is empty, because no helper was asked.
-- Add a feed domain to `allow.txt`, run `sudo sentrypi lists`, and the same curl succeeds.
+- Add a feed domain to `allow.txt`, run `sudo sentrypi-hagezi-normal-updater`, and the same curl succeeds.
 - Put both `example.com` and `ads.example.com` in `block.txt` and run the builder: Squid must still start, which proves the builder removes overlaps.
 - Feed the builder a tiny or corrupt download: it must keep the previous list and leave Squid running.
 - Note Squid's memory with `ps -o rss -C squid` before and after loading the feed, to see what the list really costs on the Pi.
 
 **3. Fail open**
 
-- **Service down:** `sudo systemctl stop sentrypi`, then curl a domain not seen before. Expect 200 and a log tag `failopen:refused`.
+- **Service down:** `sudo systemctl stop sentrypi-decision-engine`, then curl a domain not seen before. Expect 200 and a log tag `failopen:refused`.
 - **Jev slow:** point the active provider's base_url in config at an address that never answers. Expect pages to load about 0.8 seconds late with `failopen:timeout`, then without delay once the circuit breaker opens after five failures.
 - **Queue overflow:** on a test config set `children-max=1 concurrency=1 queue-size=1`, use the helper's `--test-delay 2` flag, which sleeps 2 seconds before each answer, and fire 20 curls at new domains in parallel. Every one should succeed. If any get 403, Squid treats an overflowing queue as a deny on this version, and the AI rule needs restructuring before going live.
 
@@ -637,7 +640,7 @@ On a Mac, the same flags work with `/Applications/Google Chrome.app/Contents/Mac
 
 **5. Resource use**
 
-After a day of traffic, check `systemctl status squid sentrypi` and `squidclient mgr:info`. One reported Squid 4 setup with caching off used about 11 MB after boot and 23 MB after an hour, so expect tens of megabytes.
+After a day of traffic, check `systemctl status squid sentrypi-decision-engine` and `squidclient mgr:info`. One reported Squid 4 setup with caching off used about 11 MB after boot and 23 MB after an hour, so expect tens of megabytes.
 
 ## Risks and decisions
 
@@ -660,12 +663,12 @@ After a day of traffic, check `systemctl status squid sentrypi` and `squidclient
 
 ## Phase two ideas
 
-- **DNS front end:** a small resolver on the Pi (or a plugin for an existing one) that calls the same `/v1/decide` and answers blocked names with an empty result. With the Eero handing out the Pi as DNS, this covers apps that ignore proxy settings.
+- **DNS enforcer:** a small resolver on the Pi (or a plugin for an existing one) that calls the same `/v1/decide` and answers blocked names with an empty result. With the Eero handing out the Pi as DNS, this covers apps that ignore proxy settings.
 - **WireGuard for phones away from home:** route a phone's traffic through the Pi and apply the same decisions outside the house.
 - **Per-device policy:** pass `%>a` from Squid (or the DNS client address) so a child's tablet and a work laptop get different rules.
 - **Richer facts for Jev, still without decrypting:** domain age from RDAP, certificate issuer and age, the hosting network, and how many devices have visited it.
 - **Learning from overrides:** use the decision log and your allow and block overrides to tune thresholds, then to train or fine-tune a small local model that answers the common cases on the Pi and leaves only the unknown ones to Jev.
-- **A small dashboard:** recent blocks, Jev latency, fail-open count and a one-tap allow, served by `sentrypi serve` on the LAN.
+- **A small dashboard:** recent blocks, Jev latency, fail-open count and a one-tap allow, served by `sentrypi-decision-engine serve` on the LAN.
 - **Packaging:** a Debian package or an image for a fresh Pi, if this turns into something to sell.
 
 ## Sources

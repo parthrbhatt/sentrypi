@@ -1,0 +1,23 @@
+[project]
+name = "sentrypi-decision-engine"
+version = "0.1.0"
+description = "SentryPi's decision engine: decides whether a domain should be blocked, asking Jev when no list covers it"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "sentrypi-common",
+]
+
+[tool.uv.sources]
+sentrypi-common = { workspace = true }
+
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+# The code sits directly in this folder, with no package folder inside it. These lines
+# install the folder's .py files as the `sentrypi_decision_engine` package. Only those files are
+# installed: tests/, pyproject.toml and anything else in the folder stay out.
+[tool.setuptools]
+packages = ["sentrypi_decision_engine"]
+package-dir = { sentrypi_decision_engine = "." }
+include-package-data = false

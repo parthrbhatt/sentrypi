@@ -7,10 +7,10 @@ Guidance for coding agents (and humans) working on SentryPi. Read this before ch
 SentryPi is a secure web gateway for a home network that runs on a Raspberry Pi. Phase one is:
 
 - **Squid** as an explicit forward proxy. It blocks domains on the allow list, your own blocklist and the HaGeZi Normal feed itself, before anything else runs.
-- A **Squid external ACL helper** that asks the decision service about every domain no list covers.
-- A separate **decision service** that answers "allow or block this domain?" from its cache, or by asking **Jev** (TypeSafe's model) through TypeSafe's Python SDK.
+- A **Squid external ACL helper** that asks the decision engine about every domain no list covers.
+- A separate **decision engine** that answers "allow or block this domain?" from its cache, or by asking **Jev** (TypeSafe's model) through TypeSafe's Python SDK.
 
-It decides on the domain name only. It never decrypts HTTPS, and it **fails open**: if the decision service or Jev is slow or down, traffic goes through.
+It decides on the domain name only. It never decrypts HTTPS, and it **fails open**: if the decision engine or Jev is slow or down, traffic goes through.
 
 **[docs/design.md](docs/design.md) is the source of truth.** Read it before building any piece, so you know how your piece fits the whole. This file summarises the decisions and sets the working rules; when the two disagree, ask before picking one.
 
@@ -19,8 +19,8 @@ It decides on the domain name only. It never decrypts HTTPS, and it **fails open
 These were decided on purpose. Don't swap, "improve" or work around them in a pull request. If you think one is wrong, say so in the PR description or an issue and leave the code as it is.
 
 1. **Squid is the proxy** (Squid 5 or 6, as shipped by 64-bit Raspberry Pi OS). No nginx, HAProxy, Envoy or SSL bump in phase one.
-2. **The proxy and the decision service stay separate.** Squid talks to the service only through the helper, and the helper talks to the service only over HTTP (`GET /v1/decide`). No policy, cache or Jev code in the helper, and no Squid-specific code in the service. Later front ends (DNS, WireGuard) must be able to reuse the service unchanged.
-3. **Python 3.14**, standard CPython build, installed with **uv**, with **aiohttp** for the HTTP server and the helper's client. One asyncio event loop; no threads, no free-threaded build.
+2. **The proxy and the decision engine stay separate.** Squid talks to the engine only through the helper, and the helper talks to the engine only over HTTP (`GET /v1/decide`). No policy, cache or Jev code in the helper, and no Squid-specific code in the engine. They are separate projects that never import each other (see the layout rules below). Later enforcers (DNS, WireGuard) must be able to reuse the engine unchanged.
+3. **Python 3.14**, standard CPython build, installed with **uv**, with **aiohttp** for the decision engine's HTTP server and **click** for every command. The Squid helper uses neither aiohttp nor the SDK: it speaks the little HTTP it needs over asyncio streams. One asyncio event loop; no threads, no free-threaded build.
 4. **64-bit Raspberry Pi OS only.** Wheels for aiohttp and pydantic-core exist for 64-bit Arm; don't add anything that has to compile on the Pi.
 5. **Fail open everywhere.** The helper answers `OK` (block) or `ERR` (allow) and never `BH`. Any error, timeout, bad reply or missing key means allow, with a `failopen:<reason>` tag.
 6. **Squid checks lists first:** your allow list, then your blocklist, then the HaGeZi Normal feed. Only unlisted domains reach the helper.
@@ -31,34 +31,50 @@ These were decided on purpose. Don't swap, "improve" or work around them in a pu
 
 ## Repo layout
 
+The repo is a **uv workspace**. Each folder under `src/` is its own small Python project, with its own `pyproject.toml`, its own dependencies and its own command. The code sits directly in that folder, with no package folder inside it; setuptools installs the folder's `.py` files under the project's import name (`src/common/*.py` becomes `sentrypi_common`), and leaves out `tests/` and `pyproject.toml`. One `uv.lock` and one `.venv` cover them all.
+
 ```
-AGENTS.md            this file
-docs/design.md       the phase one design: the source of truth
-README.md            what it is, Pi install steps, on-device test plan
-pyproject.toml       Python 3.14 project, managed with uv
-uv.lock              pinned versions; commit it with any dependency change
-src/sentrypi/        the Python package
-  cli.py             the `sentrypi` command: serve, helper, lists
-  helper.py          Squid external ACL helper (thin adapter, no policy)
-  service.py         aiohttp app: /v1/decide, /blocked, /v1/forget, /healthz, /metrics
-  decider.py         normalise -> cache -> breaker -> Jev, with the 0.8 s budget
-  jev.py             TypeSafe SDK client, questions, facts sent to Jev
-  policy.py          thresholds table -> verdict
-  cache.py           in-memory LRU with TTLs, saved to SQLite
-  lists.py           list builder for Squid (removes domain/subdomain overlaps)
-  ...                small modules, one job each
-deploy/              squid.conf, systemd units, config and secrets examples
-tests/               pytest; runs on any laptop or CI, no Pi, no network, no API key
+AGENTS.md                         this file
+docs/design.md                    the phase one design: the source of truth
+README.md                         what it is, Pi install steps, on-device test plan
+pyproject.toml                    the workspace: lists the projects, dev tools, pytest settings
+uv.lock                           pinned versions for every project; commit it with any dependency change
+src/
+  common/                         sentrypi-common, imported as sentrypi_common: code the others share
+    config.py, normalise.py       the config file, host name cleaning
+  decision-engine/                sentrypi-decision-engine, imported as sentrypi_decision_engine
+    service.py, decider.py, ...   aiohttp API, decision flow, jev.py, policy.py, cache.py, cli.py
+  enforcers/
+    squid/                        sentrypi-squid-enforcer, imported as sentrypi_squid_enforcer
+      helper.py, cli.py           the Squid external ACL helper: thin adapter, no policy
+  jobs/
+    hagezi-normal-updater/        sentrypi-hagezi-normal-updater, imported as sentrypi_hagezi_normal_updater
+      builder.py, cli.py          builds Squid's lists, daily
+deploy/                           squid.conf, systemd units, config and secrets examples
+tests/                            repo-wide checks: layout rules, deploy files
 ```
 
-Names: **SentryPi** in prose, **sentrypi** for the package, the command, the system user and paths (`/opt/sentrypi`, `/etc/sentrypi`, `/var/lib/sentrypi`, `/var/log/sentrypi`). The original design doc's `gateway`/`gatewayd` names map to these; `docs/design.md` already uses the new ones.
+Each project keeps its tests in its own `tests/` folder. Tests run on any laptop or CI, with no Pi, no network and no API key.
+
+**Layout rules:**
+
+- A hyphenated folder is a project's home; nothing imports from it by path. Code imports other projects only as installed packages (`import sentrypi_common`), and only those listed in its own `pyproject.toml`. Inside a project, code imports its own modules by the package name or relatively (`from . import config`). `tests/test_layout.py` checks this.
+- Don't add a package folder inside a project. Each project's `pyproject.toml` maps its folder to its import name under `[tool.setuptools]`; keep `include-package-data = false` so only the `.py` files are installed.
+- `src/decision-engine` and the enforcers never import each other, in either direction. They meet only over the HTTP API. Either may depend on `sentrypi-common`.
+- Shared code goes in `src/common` only when two or more projects use it.
+- Each project declares only the dependencies it uses. The Squid enforcer depends on click alone, so Squid can restart it quickly.
+- A new enforcer (such as DNS) goes in its own folder under `src/enforcers/`; a new scheduled job goes in its own folder under `src/jobs/`. Add it to `members` in the root `pyproject.toml`.
+
+Names: **SentryPi** in prose. Projects are `sentrypi-<name>`, their packages `sentrypi_<name>` and their commands match the project name. The system user and paths are `sentrypi` (`/opt/sentrypi`, `/etc/sentrypi`, `/var/lib/sentrypi`, `/var/log/sentrypi`). The original design doc's `gateway`/`gatewayd` names map to these; `docs/design.md` already uses the new ones.
 
 ## Running things
 
 ```sh
-uv sync                 # installs Python 3.14 deps and dev tools
+uv sync                 # installs every project and the dev tools
 uv run pytest           # all tests; must pass before every commit
-uv run sentrypi serve --config deploy/config.example.toml
+uv run sentrypi-decision-engine serve --config deploy/config.example.toml
+uv run sentrypi-squid-enforcer --help
+uv run sentrypi-hagezi-normal-updater --help
 ```
 
 Tests must not need a Raspberry Pi, Squid, internet access or a real API key. Jev is always mocked in tests. If a test needs the network, it's the wrong test.
@@ -66,9 +82,10 @@ Tests must not need a Raspberry Pi, Squid, internet access or a real API key. Je
 ## Coding conventions
 
 - Python 3.14 syntax and standard library first (`tomllib`, `sqlite3`, `asyncio.timeout`, `ipaddress`). Type hints on public functions.
-- Keep the helper's imports light: it must not import `typesafe_sdk`, `pydantic` or the service modules, because Squid restarts helpers on every reload.
-- No blocking calls on the event loop in the service. File writes in the hot path must be small.
-- Don't add a dependency without a reason in the PR description. Current set: `aiohttp`, `typesafe-sdk`, `dnspython`, `publicsuffixlist`, `idna`. Dev: `pytest`, `pytest-aiohttp`.
+- Keep the Squid helper's imports light: only the standard library and click, because Squid restarts helpers on every reload. A test checks that it loads no aiohttp, SDK or shared code.
+- Commands use click, with help text for every command and option. The Squid helper prints nothing to stdout but protocol lines and never prompts.
+- No blocking calls on the event loop in the decision engine. File writes in the hot path must be small.
+- Don't add a dependency without a reason in the PR description. Current sets: common has `idna`, `publicsuffixlist`; the decision engine has `aiohttp`, `click`, `dnspython`, `typesafe-sdk`; the Squid enforcer has `click`; the HaGeZi job has `click`. Dev: `pytest`, `pytest-aiohttp`.
 - Squid config: comments go on their own lines. Squid doesn't support comments at the end of a line, and neither do systemd unit files.
 - Logs and the cache file are written rarely, to spare the SD card.
 
@@ -79,6 +96,6 @@ Tests must not need a Raspberry Pi, Squid, internet access or a real API key. Je
 - **Never weaken the Squid access rules** (LAN only, CONNECT to 443 only, no private destinations) to make something work.
 - **Keep the design doc current.** A pull request that changes how SentryPi works (behaviour, config keys, API shapes, paths, thresholds, deployment) updates `docs/design.md` in the same pull request. Code and design never drift apart.
 - **Keep changes small and tested.** One concern per pull request, with tests for the behaviour it changes. Work on a branch and open a PR; don't push to `main`.
-- **Don't change settled decisions** (above) or the public API shapes (`/v1/decide` JSON, the helper's line protocol) without asking first.
+- **Don't change settled decisions** (above) or the public API shapes (`/v1/decide` JSON, the helper's line protocol) or the layout rules without asking first.
 - **Don't add scope.** Phase two ideas (DNS front end, WireGuard, per-device policy, dashboard, local model) stay out until they're asked for.
 - If something in the design can't work as written (a Squid version quirk, an SDK change), stop and say so rather than quietly working around it.
