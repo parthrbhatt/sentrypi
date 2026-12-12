@@ -43,11 +43,12 @@ e2e/run.sh
 |---|---|
 | `config.example.toml` | `/etc/sentrypi/config.toml` |
 | `secrets.env.example` | `/etc/sentrypi/secrets.env` (mode 600, holds the API key) |
-| `lists/allow.txt`, `lists/block.txt` | `/etc/sentrypi/lists/` |
+| `lists/allow.txt`, `lists/block.txt`, `lists/allow-ip.txt` | `/etc/sentrypi/lists/` |
 | `squid/squid.conf` | `/etc/squid/squid.conf` |
 | `systemd/*` | `/etc/systemd/system/` |
 | `logrotate/sentrypi` | `/etc/logrotate.d/sentrypi` |
 | `proxy.pac` | wherever your devices can fetch it, for automatic proxy setup |
+| `bare-ip-report.sh` | stays in `/opt/sentrypi/deploy/`; sums up the bare-IP log |
 
 ## Install on a Raspberry Pi
 
@@ -132,7 +133,8 @@ sudo -u proxy /opt/sentrypi/.venv/bin/sentrypi-squid-enforcer --help
 sudo install -d /etc/sentrypi /etc/sentrypi/lists
 sudo install -m 644 /opt/sentrypi/deploy/config.example.toml /etc/sentrypi/config.toml
 sudo install -m 600 -o root -g root /opt/sentrypi/deploy/secrets.env.example /etc/sentrypi/secrets.env
-sudo install -m 644 /opt/sentrypi/deploy/lists/allow.txt /opt/sentrypi/deploy/lists/block.txt /etc/sentrypi/lists/
+sudo install -m 644 /opt/sentrypi/deploy/lists/allow.txt /opt/sentrypi/deploy/lists/block.txt \
+    /opt/sentrypi/deploy/lists/allow-ip.txt /etc/sentrypi/lists/
 ```
 
 - In `/etc/sentrypi/config.toml`, change `block_page = "192.168.4.2:8080"` to the address you reserved for the Pi.
@@ -168,9 +170,10 @@ sudo install -m 644 /opt/sentrypi/deploy/squid/squid.conf /etc/squid/squid.conf
 sudo nano /etc/squid/squid.conf
 ```
 
-In the editor, change `192.168.4.0/22` to your LAN range and every `192.168.4.2` to the address you reserved for the Pi (the `sentrypi_ui` line and the three `deny_info` lines). Then check and restart:
+In the editor, change `192.168.4.0/22` to your LAN range and every `192.168.4.2` to the address you reserved for the Pi (the `sentrypi_ui` line and the four `deny_info` lines). Then make the folder for the bare-IP log, check and restart:
 
 ```sh
+sudo install -d -o proxy -g proxy -m 750 /var/log/squid/bare-ip
 sudo squid -k parse
 sudo systemctl restart squid
 ```
@@ -183,13 +186,28 @@ sudo install -m 644 /opt/sentrypi/deploy/logrotate/sentrypi /etc/logrotate.d/sen
 systemctl list-timers sentrypi-hagezi-normal-updater.timer
 ```
 
-The timer rebuilds the lists at about 4 a.m. and reloads Squid. Logs are kept for 30 days. If the SD card is the only disk, consider pointing `[log] decisions` at a USB drive.
+The timer rebuilds the lists at about 4 a.m. and reloads Squid. SentryPi's logs are kept for 30 days, and the bare-IP log for eight weeks. If the SD card is the only disk, consider pointing `[log] decisions` at a USB drive.
 
 ### 9. Point a device at it
 
 Test with a separate Chrome profile first (the test plan below). When you're happy, set a device's proxy to `sentrypi.local` port `3128`, or host `deploy/proxy.pac` somewhere the device can reach and give its address as the automatic proxy configuration URL. The PAC file goes direct when the Pi can't be reached, so a Pi that is off doesn't cut the device off.
 
 On a device that can't find `sentrypi.local` (many Android devices), use the Pi's reserved address instead, such as `192.168.4.2`, in the proxy setting or in a copy of the PAC file. Check with that device first: with the PAC file, a device that can't look up the name goes direct without any warning, so nothing is filtered.
+
+## Visits by bare IP address
+
+A visit to an IP address instead of a name, such as `http://203.0.113.7/`, skips every domain list, and Jev can't judge a bare number. SentryPi blocks those visits unless the address is on your IP allow list, but it starts in log-only mode, because some apps, games, video calls, smart-home devices and update services do connect by address, and it's better to find them in a log than when something breaks.
+
+1. **Log for a week.** `bare_ip = "log"` under `[lists]` in `/etc/sentrypi/config.toml` is the default. Every bare-IP visit that isn't on your IP allow list is let through and written to `/var/log/squid/bare-ip/bare-ip.log`.
+2. **Read the report.**
+
+   ```sh
+   sudo /opt/sentrypi/deploy/bare-ip-report.sh
+   ```
+
+   One line per address and port, busiest first: visits, address, port, last seen, the devices (LAN addresses) that made them, and Squid's results. It reads the rotated copies too.
+3. **Build the allow list.** Put each address or range that should keep working in `/etc/sentrypi/lists/allow-ip.txt` (`203.0.113.7`, `198.51.100.0/24`, `2001:db8::/32`), then run `sudo sentrypi-hagezi-normal-updater`. A whois lookup (`whois 203.0.113.7`) shows who owns an address you don't recognise. Anything on the allow list skips the log and the helper.
+4. **Switch blocking on.** Set `bare_ip = "block"` and run `sudo sentrypi-hagezi-normal-updater`. A blocked plain-HTTP visit shows SentryPi's block page; a blocked HTTPS visit fails like any other block. The log keeps recording every bare-IP visit not on the list, now with `TCP_DENIED`, so a device that breaks later shows up there. Set `bare_ip = "log"` and run the builder again to turn blocking off.
 
 ## Switching the Jev provider
 
@@ -247,6 +265,14 @@ After each, `sudo tail /var/log/squid/access.log` should show the domain and the
 - Put both `example.com` and `ads.example.com` in `block.txt` and run `sudo sentrypi-hagezi-normal-updater`: Squid must still be running (`systemctl status squid`), which proves the builder removes overlaps. Take them out again.
 - Feed the builder a bad download: set `feed_url` in `config.toml` to a small file such as `https://raw.githubusercontent.com/hagezi/dns-blocklists/main/README.md` and run `sudo sentrypi-hagezi-normal-updater`. It must log that the feed was rejected, keep the previous `feed.squid` and leave Squid running. Put `feed_url` back.
 - Note Squid's memory with `ps -o rss -C squid` before and after loading the feed, to see what the list really costs on the Pi.
+
+### 3b. Bare IP addresses
+
+Use any public address, such as one from `dig +short example.com`.
+
+- In log-only mode (the default), `curl -x http://sentrypi.local:3128 -sI http://<address>/` gets the site's answer, `sudo tail /var/log/squid/bare-ip/bare-ip.log` shows the visit with your laptop's address, and `sudo /opt/sentrypi/deploy/bare-ip-report.sh` lists it.
+- Set `bare_ip = "block"` in `config.toml` and run `sudo sentrypi-hagezi-normal-updater`: the same curl gets a 302 to `http://192.168.4.2:8080/blocked/ip?d=<address>`, and `curl -x http://sentrypi.local:3128 -sI https://<address>/` fails with 307. `curl -x http://sentrypi.local:3128 -sI http://example.com` still works.
+- Put the address on `/etc/sentrypi/lists/allow-ip.txt` and run the builder: both curls work again, and the bare-IP log gets no new line. Take the address out and set `bare_ip` back to `"log"` afterwards, until your week of logging is done.
 
 ### 4. Fail open
 

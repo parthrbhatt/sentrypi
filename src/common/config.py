@@ -115,9 +115,9 @@ class LogConfig:
 
 @dataclass(frozen=True)
 class ListsConfig:
-    # allow.txt and block.txt, edited by you.
+    # allow.txt, block.txt and allow-ip.txt, edited by you.
     source_dir: str = "/etc/sentrypi/lists"
-    # allow.squid, block.squid and feed.squid, read by Squid.
+    # allow.squid, block.squid, feed.squid, allow-ip.squid and bare-ip.conf, read by Squid.
     output_dir: str = "/etc/squid/sentrypi"
     # Last good feed download.
     state_dir: str = "/var/lib/sentrypi"
@@ -130,6 +130,9 @@ class ListsConfig:
     # "reconfigure" or "restart" after new lists are in place.
     reload: str = "reconfigure"
     change_log: str = "/var/log/sentrypi/list-changes.jsonl"
+    # Visits by bare IP address (no host name): "log" logs each one that isn't on
+    # allow-ip.txt and lets it through; "block" refuses it.
+    bare_ip: str = "log"
 
 
 @dataclass(frozen=True)
@@ -225,6 +228,8 @@ def parse(data: dict[str, Any]) -> Config:
     _check_api_is_loopback(cfg.listen.api)
     if cfg.lists.reload not in ("reconfigure", "restart"):
         raise ConfigError("[lists] reload must be \"reconfigure\" or \"restart\"")
+    if cfg.lists.bare_ip not in ("log", "block"):
+        raise ConfigError("[lists] bare_ip must be \"log\" or \"block\"")
     return cfg
 
 

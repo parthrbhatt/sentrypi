@@ -91,6 +91,12 @@ acl my_allow   dstdomain -n "/etc/squid/sentrypi/allow.squid"
 acl my_block   dstdomain -n "/etc/squid/sentrypi/block.squid"
 acl feed_block dstdomain -n "/etc/squid/sentrypi/feed.squid"
 
+# ---- Visits by bare IP address, such as http://203.0.113.7/, which no list or Jev can judge
+# ip_literal: the request's host is an IPv4 or IPv6 address, not a name.
+acl ip_literal dstdom_regex -n -i ^[0-9]+(\.[0-9]+){3}$ ^\[?[0-9a-f.]*:[0-9a-f:.]*\]?$
+# Your IP allow list, built from /etc/sentrypi/lists/allow-ip.txt.
+acl my_allow_ip dst "/etc/squid/sentrypi/allow-ip.squid"
+
 # ---- AI decision: helper answers OK = block, ERR = allow
 external_acl_type ai_gate ttl=600 negative_ttl=30 grace=50 \
     children-max=2 children-startup=1 children-idle=1 \
@@ -110,6 +116,11 @@ http_access deny private_dst
 http_access deny !localnet
 # your exceptions beat every list and Jev
 http_access allow localnet my_allow
+# bare IP addresses on your IP allow list
+http_access allow localnet ip_literal my_allow_ip
+# Visits by any other bare IP address: built from [lists] bare_ip in /etc/sentrypi/config.toml.
+# Log-only mode ("log") leaves this file empty; "block" puts "http_access deny ip_literal" here.
+include /etc/squid/sentrypi/bare-ip.conf
 # your own blocklist
 http_access deny my_block
 # public ad, tracker and malware list
@@ -123,6 +134,7 @@ http_access deny all
 deny_info http://192.168.4.2:8080/blocked/list?d=%H my_block
 deny_info http://192.168.4.2:8080/blocked/list?d=%H feed_block
 deny_info http://192.168.4.2:8080/blocked/ai?d=%H ai_blocked
+deny_info http://192.168.4.2:8080/blocked/ip?d=%H ip_literal
 
 # ---- No page caching
 cache deny all
@@ -136,6 +148,11 @@ via off
 # ---- Logging: one line per request, with the helper's decision tag
 logformat gw %ts.%03tu %6tr %>a %Ss/%03>Hs %<st %rm %>rd %ea
 access_log daemon:/var/log/squid/access.log logformat=gw
+# Every visit by a bare IP address that isn't on your IP allow list, whether or not it was
+# blocked: time, device, method, address, port, result. Build allow-ip.txt from it before
+# switching bare_ip to "block". deploy/bare-ip-report.sh sums it up.
+logformat bare_ip %{%Y-%m-%dT%H:%M:%S%z}tl %>a %rm %>rd %>rP %Ss/%03>Hs
+access_log daemon:/var/log/squid/bare-ip/bare-ip.log logformat=bare_ip ip_literal !my_allow_ip !private_dst
 cache_log /var/log/squid/cache.log
 
 shutdown_lifetime 3 seconds
@@ -144,7 +161,7 @@ coredump_dir /var/spool/squid
 
 **Why each part is there**
 
-- **LAN only:** `deny !localnet` comes before the AI rule, so strangers can't use the proxy and can't run up Jev calls. 192.168.4.0/22 is the Eero default, and 192.168.4.2 is an example of the fixed address you reserve for the Pi in the Eero app. Squid matches and redirects by address, so that address is written in squid.conf (the `sentrypi_ui` line and the three `deny_info` lines) and in the engine's `block_page` setting; Squid itself listens on port 3128 on every address the Pi has. Devices find the Pi by name, as `sentrypi.local`, which the Pi announces on the network once its hostname is `sentrypi`. Many Android devices can't look up `.local` names; they use the reserved address instead. Macs and iPhones often reach `sentrypi.local` over link-local IPv6 (fe80::), so `localnet` includes fe80::/10; those addresses only work on the same network and are never routed from outside.
+- **LAN only:** `deny !localnet` comes before the AI rule, so strangers can't use the proxy and can't run up Jev calls. 192.168.4.0/22 is the Eero default, and 192.168.4.2 is an example of the fixed address you reserve for the Pi in the Eero app. Squid matches and redirects by address, so that address is written in squid.conf (the `sentrypi_ui` line and the four `deny_info` lines) and in the engine's `block_page` setting; Squid itself listens on port 3128 on every address the Pi has. Devices find the Pi by name, as `sentrypi.local`, which the Pi announces on the network once its hostname is `sentrypi`. Many Android devices can't look up `.local` names; they use the reserved address instead. Macs and iPhones often reach `sentrypi.local` over link-local IPv6 (fe80::), so `localnet` includes fe80::/10; those addresses only work on the same network and are never routed from outside.
 - **Safe ports and CONNECT to 443 only:** stops the proxy being used to tunnel SSH, SMTP or anything else.
 - **Block page before the port rule:** a device that sends everything through the proxy, such as the Chrome profile in the test plan, fetches the block page through Squid too. Port 8080 isn't a safe port, so the block page rule comes before `deny !Safe_ports`, and after `deny CONNECT !SSL_ports`. It lets through only plain HTTP from the LAN to the Pi's address on port 8080, where the engine serves nothing but `/blocked/*`; every other port, a CONNECT to 8080 and clients outside the LAN are still refused. Devices using `deploy/proxy.pac` go to the Pi directly and never reach this rule.
 - **No CONNECT or HTTP to private addresses:** stops a web page, or a compromised device, using the Pi to reach the Eero's admin page or other home devices. The one exception is SentryPi's own block page on port 8080.
@@ -155,6 +172,7 @@ coredump_dir /var/spool/squid
 - **deny_info:** blocked plain-HTTP requests are redirected to a page on the Pi that says why. Blocked HTTPS requests just fail, because browsers refuse to show a proxy's page for CONNECT; Chrome shows ERR_TUNNEL_CONNECTION_FAILED.
 - **cache deny all:** Squid only passes traffic through, which keeps memory in the tens of megabytes and nothing on the SD card but logs.
 - **forwarded_for delete and via off:** websites don't learn the device's LAN address or that a proxy is in use.
+- **Bare IP addresses:** a request whose host is an IP address, such as `http://203.0.113.7/` or `CONNECT 203.0.113.7:443`, matches no domain list, and Jev can't judge a number. See "Visits by bare IP address" below.
 - **%ea in the log:** the helper returns a short tag such as `log=jev:block:0.91` so every Squid log line says why it was decided.
 
 Two things to confirm on the real Pi: that `%>rd` gives the bare host for CONNECT on the installed Squid version, and that a full helper queue really allows rather than denies. Both are in the test plan below.
@@ -178,11 +196,22 @@ Known domains are blocked by Squid itself, ahead of the AI check, so they cost n
 1. Download the feed over HTTPS to a temporary file.
 2. Reject the download if it's suspiciously small or large (fewer than 50,000 or more than 500,000 lines) or more than 0.1% of its lines aren't valid domain names; keep the last good copy (in `/var/lib/sentrypi/feed.txt`) in that case. A handful of bad lines in an otherwise good feed are skipped rather than costing a day's update. All three limits are settings under `[lists]`. Lines in your own files that aren't domain names are skipped with a warning.
 3. Lowercase, strip comments and blanks, convert to punycode, add the leading dot, sort, remove duplicates and remove any entry already covered by a parent domain.
-4. Write `allow.squid`, `block.squid` and `feed.squid` next to the live files in `/etc/squid/sentrypi/`. An empty list gets the single entry `.invalid`, so Squid never sees an empty ACL.
+4. Write `allow.squid`, `block.squid` and `feed.squid` next to the live files in `/etc/squid/sentrypi/`. An empty list gets the single entry `.invalid`, so Squid never sees an empty ACL. Also write `allow-ip.squid` from `allow-ip.txt` (overlapping ranges merged; an empty list gets the documentation address 192.0.2.255, which is never on the internet) and `bare-ip.conf` from `[lists] bare_ip` (see "Visits by bare IP address" below).
 5. Swap the new files in, run `squid -k parse`; if it fails, put the old files back and stop.
 6. Run `squid -k reconfigure`. No cache needs clearing, because Squid checks the lists before it asks the helper.
 
-A reconfigure restarts the helpers, so lookups in flight at that moment fail open; that's harmless once a day. If `squid -k reconfigure` fails, the builder falls back to `systemctl restart squid`; `reload = "restart"` under `[lists]` makes it always restart. Each run also writes what was added to or removed from your allow and block files to `/var/log/sentrypi/list-changes.jsonl`.
+A reconfigure restarts the helpers, so lookups in flight at that moment fail open; that's harmless once a day. If `squid -k reconfigure` fails, the builder falls back to `systemctl restart squid`; `reload = "restart"` under `[lists]` makes it always restart. Each run also writes what was added to or removed from your allow, block and IP allow files to `/var/log/sentrypi/list-changes.jsonl`.
+
+### Visits by bare IP address
+
+A device that connects to an IP address instead of a name skips every domain list, and Jev has nothing to judge but a number. Normal browsing almost never does this; malware, phishing kits and some apps, games, video calls, smart-home gear and update services do. So SentryPi blocks visits by bare IP address unless the address is on your IP allow list, and starts in log-only mode so that list can be built from what the household really uses before anything breaks.
+
+- **`ip_literal`** matches a request whose host is an IPv4 address (four dotted numbers) or an IPv6 address (it has a colon, which no host name can). Private and loopback addresses are already refused by `private_dst`, and SentryPi's own block page is allowed before this, so only public addresses reach these rules.
+- **`my_allow_ip`** is built from `/etc/sentrypi/lists/allow-ip.txt`: single addresses or ranges such as `203.0.113.7`, `198.51.100.0/24` or `2001:db8::/32`, one per line. `http_access allow localnet ip_literal my_allow_ip` comes right after your domain allow list. An allowed address goes straight out, without the helper.
+- **The switch** is `bare_ip` under `[lists]` in `/etc/sentrypi/config.toml`, `"log"` (the default) or `"block"`. The list builder turns it into `/etc/squid/sentrypi/bare-ip.conf`, which squid.conf includes right after the IP allow rule: empty in log-only mode, `http_access deny ip_literal` when blocking. A change takes effect when the builder next runs (`sudo sentrypi-hagezi-normal-updater`, or the daily timer). In log-only mode a bare-IP visit carries on to the helper, and the engine allows it with the tag `ip-literal`, as before.
+- **The log.** Every bare-IP visit not on the IP allow list, blocked or not, gets a line in `/var/log/squid/bare-ip/bare-ip.log`: time, device address, method, IP address, port and Squid's result (`TCP_DENIED` when blocked). It has its own folder because the Squid package rotates `/var/log/squid/*.log` daily and keeps two days; SentryPi's logrotate file keeps this one for eight weeks, rotating it weekly with `copytruncate`. `deploy/bare-ip-report.sh` sums it up, rotated copies included: one line per address and port, busiest first, with the last time seen, the devices and the results.
+- **Block page.** A blocked plain-HTTP visit is redirected to `/blocked/ip?d=<address>`, which says the site was visited by its address and that unblocking means adding it to the IP allow list. A blocked CONNECT fails like any other (307).
+- **The plan:** run in log-only mode for a week, read the report, put on `allow-ip.txt` what should keep working, then set `bare_ip = "block"` and run the builder. The IP allow list covers addresses only, not ports, so allowing an address allows every port Squid allows (80 and 443).
 
 **Which feed.** [HaGeZi's DNS blocklists](https://github.com/hagezi/dns-blocklists) suit this well: they come in a plain "wildcard domains" format that maps directly onto `dstdomain`, in several sizes, at the time of reading:
 
@@ -294,7 +323,7 @@ Starlette with uvicorn and httpx would also work, but that's three packages and 
 
 ### How a domain is decided
 
-1. **Normalise:** lowercase, strip the port and trailing dot, convert to punycode, and work out the registrable domain (eTLD+1) from the public suffix list. A bare IP address gets its own policy, allow and tag `ip-literal` in phase one.
+1. **Normalise:** lowercase, strip the port and trailing dot, convert to punycode, and work out the registrable domain (eTLD+1) from the public suffix list. A bare IP address is allowed with the tag `ip-literal` without asking Jev; it only gets this far in log-only mode or from an enforcer without Squid's rules, because Squid handles bare-IP visits itself (see "Visits by bare IP address").
 2. **Lists:** Squid enforces your allow list, your blocklist and the ad and tracker feed before it asks the helper, so in phase one the engine never sees a listed domain. It loads the same built files only for enforcers that have no lists of their own, such as a DNS enforcer in phase two. Entries match the domain and all its subdomains, so `example.com` covers `cdn.example.com`. Lists never call Jev.
 3. **Cache:** an in-memory LRU keyed by full host name. A hit answers in microseconds.
 4. **Jev:** on a miss, one call per domain; concurrent requests for the same domain wait on the same asyncio task instead of each calling Jev. The answer gets an 800 ms budget.
@@ -306,7 +335,7 @@ Starlette with uvicorn and httpx would also work, but that's three packages and 
 | Endpoint | Who calls it | What it does |
 |---|---|---|
 | `GET /v1/decide?domain=…` | Helper (loopback only) | Returns the decision as JSON, example below |
-| `GET /blocked/list?d=…` and `GET /blocked/ai?d=…` | Browsers on the LAN, via Squid's redirect | A plain block page with the domain, the reason and how to ask for it to be unblocked; it has no unblock button |
+| `GET /blocked/list?d=…`, `GET /blocked/ai?d=…` and `GET /blocked/ip?d=…` | Browsers on the LAN, via Squid's redirect | A plain block page with the domain, the reason and how to ask for it to be unblocked; it has no unblock button |
 | `POST /v1/forget?domain=…` | You, on the Pi (loopback only) | Clears the cached decision for a domain, so Jev is asked again |
 | `GET /healthz` | systemd, monitoring | Says whether the engine is up and whether the circuit breaker is open |
 | `GET /metrics` | Prometheus, or curl | Decisions by source, cache hit rate, Jev latency, fail-open count |
@@ -602,9 +631,10 @@ Upgrading is `uv sync --frozen --all-packages` against a new `uv.lock`, then `sy
 
 ### What to log
 
-Two logs, both kept on the Pi only.
+Three logs, all kept on the Pi only.
 
 - **Squid's access log:** one line per request, with the decision tag. This gives volume per domain and per device.
+- **Bare-IP log** (`/var/log/squid/bare-ip/bare-ip.log`): one line per visit by a bare IP address that isn't on the IP allow list, kept eight weeks, to build that list (see "Visits by bare IP address").
 - **Decision log** (`/var/log/sentrypi/decisions.jsonl`): one line per decision actually made, not per request. Each line holds the time, host, the facts sent to Jev, the full probabilities Jev returned, the model version, latency, tokens, the verdict, which rule fired and the policy version.
 
 The decision log is the training set and the blog's data: it shows how often Jev was used, how sure it was, how fast it answered and where it disagreed with you once you start overriding it. The list builder logs every change to your allow and block files, and each one is a label against Jev's earlier answer for that domain. Keep 30 days with logrotate, and write logs to a USB drive if the SD card is the only disk.
@@ -643,6 +673,12 @@ After each, `tail /var/log/squid/access.log` should show the domain and the tag.
 - Feed the builder a tiny or corrupt download: it must keep the previous list and leave Squid running.
 - Note Squid's memory with `ps -o rss -C squid` before and after loading the feed, to see what the list really costs on the Pi.
 
+**Bare IP address checks** (use any public address, such as one from `dig +short example.com`)
+
+- In log-only mode (the default), `curl -x http://sentrypi.local:3128 -sI http://<address>/` gets the site's answer, and `sudo tail /var/log/squid/bare-ip/bare-ip.log` shows the visit with your laptop's address. `/opt/sentrypi/deploy/bare-ip-report.sh` lists it.
+- Set `bare_ip = "block"`, run the builder: the same curl gets a 302 to `/blocked/ip?d=<address>`, and `https://<address>/` fails with 307. A host name that resolves to that address still works.
+- Put the address on `allow-ip.txt`, run the builder: both work again and the bare-IP log gets no new line. Take it out and set `bare_ip` back afterwards.
+
 **3. Fail open**
 
 - **Service down:** `sudo systemctl stop sentrypi-decision-engine`, then curl a domain not seen before. Expect 200 and a log tag `failopen:refused`.
@@ -672,7 +708,7 @@ Most of the plan above also runs on every pull request, in the `e2e-tests` job, 
 - **Jev** is `e2e/fake_jev.py`, a small server that answers TypeSafe's `POST /v1/systemone` like OpenRouter, chosen by the host's first label (`ads.*` blocked, `cdn.*` infrastructure, `slow.*` answers after 1.5 s, `hang.*` never in time, `error.*` fails). The engine reaches it through an ordinary `[jev.fake]` provider table, so no code knows it's a test. It also saves every request it gets, so the test can check what Jev was sent.
 - **Lists** are built by the real `sentrypi-hagezi-normal-updater --offline` from small allow, block and feed files, and one test edits `allow.txt` and runs it again, so `squid -k parse` and `squid -k reconfigure` run for real.
 
-It checks: refusing clients outside the LAN, CONNECT to ports other than 443 and private addresses; allowed sites over HTTP and CONNECT; the allow list beating the blocklist and Jev, subdomain matches, overlap removal, and that listed domains reach neither the helper nor Jev; Jev's blocks and allows reaching Squid with their log tags and the block page reasons; plain-HTTP URLs with a path or a query string being blocked by the lists and Jev like the bare host, with only the host name reaching the helper and Jev and the query string appearing nowhere but at the website; the engine's cache; failing open on a slow Jev, a silent Jev and a stopped engine; the late answer reaching the cache; and the circuit breaker opening after five errors. It doesn't cover HTTPS to real sites, the queue overflow check, Chrome, memory, or anything specific to the Pi.
+It checks: refusing clients outside the LAN, CONNECT to ports other than 443 and private addresses; allowed sites over HTTP and CONNECT; the allow list beating the blocklist and Jev, subdomain matches, overlap removal, and that listed domains reach neither the helper nor Jev; visits by bare IP address in log-only mode (let through and logged with device, address and port, and summed up by the report script), in blocking mode (the IP block page over HTTP, 307 over CONNECT, a host name at the same address unaffected) and on the IP allow list (let through without the helper or a log line); Jev's blocks and allows reaching Squid with their log tags and the block page reasons; plain-HTTP URLs with a path or a query string being blocked by the lists and Jev like the bare host, with only the host name reaching the helper and Jev and the query string appearing nowhere but at the website; the engine's cache; failing open on a slow Jev, a silent Jev and a stopped engine; the late answer reaching the cache; and the circuit breaker opening after five errors. It doesn't cover HTTPS to real sites, the queue overflow check, Chrome, memory, or anything specific to the Pi.
 
 Two things it found about the deployed config:
 
@@ -687,6 +723,7 @@ Two things it found about the deployed config:
 | Jev blocks something important (an update server, a login provider) | Apps break in ways that are hard to trace | Infrastructure rule overrides blocks, strict thresholds, one-line allow-list fix, every block logged with its reason |
 | Sending browsing history to a cloud service | Every new host name the household visits leaves the house | Only the host name and DNS facts are sent, never URLs, paths or device addresses; each domain is sent once per cache period. Each provider's data retention terms are worth checking before go-live; Vercel offers zero data retention only with purchased credits or a paid plan |
 | Domain-only decisions are coarse | Can't block one page on a big site, can't see inside HTTPS | Accepted for phase one; a deliberate trade for not decrypting |
+| Blocking visits by bare IP address breaks something | An app, game, video call or smart-home device that connects to a raw address stops working | Log-only mode first: a week of the bare-IP log shows what connects by address, and `allow-ip.txt` covers it before blocking is switched on; each block is in the log with the device |
 | Apps that ignore proxy settings | Smart TVs, games and many phone apps bypass an explicit proxy | Accepted for phase one; the deployment model table shows which later model closes the gap |
 | The Pi fails | Devices set to use the proxy lose the web | Use a PAC file with a `DIRECT` fallback so browsers go direct when the Pi is unreachable |
 | SD card wear | Logs and cache saves wear the card | No page cache, cache saved every 10 minutes, logs rotated, a USB drive for logs if possible |
@@ -697,6 +734,7 @@ Two things it found about the deployed config:
 - **First visit:** a new site waits up to 0.8 s for Jev, so a new bad site is caught on its first visit rather than its second.
 - **Jev provider:** a setting, with OpenRouter first, since you already have an account there, and Vercel or TypeSafe one config change away, as in the Jev provider setting section.
 - **Block page:** it only explains the block. Unblocking is an edit to the allow list, so nobody on the home network can lift a block with one click.
+- **Bare IP addresses:** visits by IP address instead of a name are blocked unless the address is on your IP allow list, starting in log-only mode for a week to build that list. A threat IP feed adds little once this is on, and Jev can't judge a bare number, so neither is used.
 
 ## Phase two ideas
 

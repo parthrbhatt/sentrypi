@@ -40,6 +40,7 @@ def test_unknown_provider_is_an_error():
         {"cache": {"ttl_allow": "a day"}},
         {"facts": {"cname_lookup": 1}},
         {"lists": {"reload": "kill"}},
+        {"lists": {"bare_ip": "allow"}},
     ],
 )
 def test_bad_config_is_rejected(data):
@@ -93,3 +94,8 @@ def test_localhost_resolving_to_a_lan_address_is_rejected(monkeypatch):
 
 def test_block_page_may_listen_on_the_lan():
     assert parse({"listen": {"block_page": "192.168.1.10:8080"}}).listen.block_page == "192.168.1.10:8080"
+
+
+def test_bare_ip_starts_in_log_only_mode():
+    assert parse({}).lists.bare_ip == "log"
+    assert parse({"lists": {"bare_ip": "block"}}).lists.bare_ip == "block"
