@@ -6,6 +6,7 @@ requires-python = "==3.14.*"
 members = [
     "sentrypi-common",
     "sentrypi-decision-engine",
+    "sentrypi-squid-enforcer",
 ]
 
 [manifest.dependency-groups]
@@ -14,6 +15,7 @@ dev = [
     { name = "pytest-aiohttp", specifier = ">=1.1" },
     { name = "sentrypi-common", editable = "src/common" },
     { name = "sentrypi-decision-engine", editable = "src/decision-engine" },
+    { name = "sentrypi-squid-enforcer", editable = "src/enforcers/squid" },
 ]
 
 [[package]]
@@ -525,6 +527,17 @@ requires-dist = [
     { name = "sentrypi-common", editable = "src/common" },
     { name = "typesafe-sdk", specifier = ">=0.7.6" },
 ]
+
+[[package]]
+name = "sentrypi-squid-enforcer"
+version = "0.1.0"
+source = { editable = "src/enforcers/squid" }
+dependencies = [
+    { name = "click" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "click", specifier = ">=8.2" }]
 
 [[package]]
 name = "tenacity"
