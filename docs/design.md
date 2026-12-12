@@ -171,13 +171,13 @@ Known domains are blocked by Squid itself, ahead of the AI check, so they cost n
 **The list builder** (`sentrypi-hagezi-normal-updater`, run daily by a systemd timer and by hand after editing your files):
 
 1. Download the feed over HTTPS to a temporary file.
-2. Reject the download if it's suspiciously small or large (fewer than 50,000 or more than 500,000 lines) or has lines that aren't valid domain names; keep yesterday's file in that case.
+2. Reject the download if it's suspiciously small or large (fewer than 50,000 or more than 500,000 lines) or more than 0.1% of its lines aren't valid domain names; keep the last good copy (in `/var/lib/sentrypi/feed.txt`) in that case. A handful of bad lines in an otherwise good feed are skipped rather than costing a day's update. All three limits are settings under `[lists]`. Lines in your own files that aren't domain names are skipped with a warning.
 3. Lowercase, strip comments and blanks, convert to punycode, add the leading dot, sort, remove duplicates and remove any entry already covered by a parent domain.
 4. Write `allow.squid`, `block.squid` and `feed.squid` next to the live files in `/etc/squid/sentrypi/`. An empty list gets the single entry `.invalid`, so Squid never sees an empty ACL.
 5. Swap the new files in, run `squid -k parse`; if it fails, put the old files back and stop.
 6. Run `squid -k reconfigure`. No cache needs clearing, because Squid checks the lists before it asks the helper.
 
-A reconfigure restarts the helpers, so lookups in flight at that moment fail open; that's harmless once a day. If a reconfigure ever leaves Squid using the old lists, the builder falls back to a full restart.
+A reconfigure restarts the helpers, so lookups in flight at that moment fail open; that's harmless once a day. If `squid -k reconfigure` fails, the builder falls back to `systemctl restart squid`; `reload = "restart"` under `[lists]` makes it always restart. Each run also writes what was added to or removed from your allow and block files to `/var/log/sentrypi/list-changes.jsonl`.
 
 **Which feed.** [HaGeZi's DNS blocklists](https://github.com/hagezi/dns-blocklists) suit this well: they come in a plain "wildcard domains" format that maps directly onto `dstdomain`, in several sizes, at the time of reading:
 
