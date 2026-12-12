@@ -36,6 +36,7 @@ The repo is a **uv workspace**. Each folder under `src/` is its own small Python
 ```
 AGENTS.md                         this file
 docs/design.md                    the phase one design: the source of truth
+.github/workflows/tests.yml       CI: runs every test on each pull request and push to main
 README.md                         what it is, Pi install steps, on-device test plan
 pyproject.toml                    the workspace: lists the projects, dev tools, pytest settings
 uv.lock                           pinned versions for every project; commit it with any dependency change
@@ -78,6 +79,8 @@ uv run sentrypi-hagezi-normal-updater --help
 ```
 
 Tests must not need a Raspberry Pi, Squid, internet access or a real API key. Jev is always mocked in tests. If a test needs the network, it's the wrong test.
+
+CI runs the same `uv sync --locked` and `uv run pytest` on Python 3.14 for every pull request and every push to `main` (`.github/workflows/tests.yml`). Merge only when that check is green. `--locked` also fails it when `uv.lock` is out of date, so run `uv lock` and commit the lock with any dependency change.
 
 ## Coding conventions
 

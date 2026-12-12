@@ -25,7 +25,7 @@ uv run pytest
 uv run sentrypi-decision-engine serve --config deploy/config.example.toml
 ```
 
-Nothing in the tests needs a Pi, Squid or an API key: Jev and Squid are faked.
+Nothing in the tests needs a Pi, Squid or an API key: Jev and Squid are faked. GitHub Actions runs the same tests on every pull request and every push to `main`.
 
 ## What's in `deploy/`
 
