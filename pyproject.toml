@@ -1,0 +1,36 @@
+# The SentryPi workspace. Each folder listed below is its own Python project, with its own
+# pyproject.toml and dependencies; uv installs them all into one .venv from one uv.lock.
+# Projects import each other only as installed packages they declare as dependencies,
+# never by file path. See AGENTS.md for the layout rules.
+[tool.uv.workspace]
+members = [
+    "src/common",
+    "src/decision-engine",
+]
+
+[tool.uv]
+# The workspace root is not a package itself.
+package = false
+
+[dependency-groups]
+# `uv sync` installs every project plus the test tools. On the Pi, use
+# `uv sync --all-packages --no-dev` for the projects alone.
+dev = [
+    "sentrypi-common",
+    "sentrypi-decision-engine",
+    "pytest>=8",
+    "pytest-aiohttp>=1.1",
+]
+
+[tool.uv.sources]
+sentrypi-common = { workspace = true }
+sentrypi-decision-engine = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "src"]
+# Test files in different projects may share a name.
+addopts = ["--import-mode=importlib"]
+# Lets the decision engine's tests import their shared fakes.
+pythonpath = ["src/decision-engine/tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
