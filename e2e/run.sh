@@ -1,0 +1,424 @@
+#!/usr/bin/env bash
+# End-to-end test: real Squid, the real helper, decision engine and list builder, with a
+# fake Jev and fake websites, so it needs no internet and no API key. Each check is one
+# curl through the proxy (or, where noted, one look at what Squid or the engine recorded).
+#
+#   sudo e2e/setup.sh     # once per machine: installs Squid, adds test addresses
+#   uv sync
+#   e2e/run.sh
+#
+# Squid's config is deploy/squid/squid.conf itself, with only its file paths changed and a
+# few lines added at the end; see make_squid_conf below. The run's files (configs, logs,
+# lists) stay in $SENTRYPI_E2E_WORK, or a new temporary folder, which is printed at the end.
+set -uo pipefail
+
+# Nothing here may go through another proxy, or skip ours because of NO_PROXY.
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
+
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+WORK=${SENTRYPI_E2E_WORK:-$(mktemp -d -t sentrypi-e2e.XXXXXX)}
+mkdir -p "$WORK"
+WORK=$(cd "$WORK" && pwd)
+
+PI=192.168.4.2          # the Pi in deploy/squid/squid.conf: Squid and the block page
+DEVICE=192.168.4.20     # a device on the LAN (curl's source address)
+ORIGIN=198.18.0.10      # the fake websites
+PROXY=http://$PI:3128
+ENGINE=http://127.0.0.1:8080
+FAKE_JEV_ADDR=127.0.0.1:18081
+FAKE_JEV=http://$FAKE_JEV_ADDR
+SQUID_USER=${SENTRYPI_E2E_SQUID_USER:-proxy}
+# Its own service name, so its shared memory never clashes with the system's Squid.
+SQUID_SERVICE=sentrypie2e
+
+# Every domain a test asks for. Squid resolves each through the test hosts file, because
+# its private-address rule looks up every destination before the lists are checked.
+DOMAINS=(
+    allowed.e2e.test allowed2.e2e.test cdn.e2e.test ads.e2e.test malware.e2e.test
+    cached.e2e.test slow.e2e.test hang.e2e.test down.e2e.test
+    myallow.e2e.test myblock.e2e.test ads.myblock.e2e.test both.e2e.test
+    feed.e2e.test www.feed.e2e.test unfeed.e2e.test
+    error1.e2e.test error2.e2e.test error3.e2e.test error4.e2e.test error5.e2e.test error6.e2e.test
+)
+
+PIDS=()
+PASSED=0
+FAILED=0
+KNOWN=0
+FAILURES=()
+
+log() { printf '%s\n' "$*"; }
+die() { printf 'e2e: %s\n' "$*" >&2; exit 2; }
+
+pass() { PASSED=$((PASSED + 1)); printf '  ok    %s\n' "$1"; }
+fail() { FAILED=$((FAILED + 1)); FAILURES+=("$1"); printf '  FAIL  %s\n        %s\n' "$1" "$2"; }
+
+# A check that fails today for a reason already reported, and is kept so the run says so.
+# It never fails the run; if it starts passing, the run says to turn it back into a check.
+# known NAME NEEDLE HAYSTACK WHY
+known() {
+    KNOWN=$((KNOWN + 1))
+    if [[ "$3" == *"$2"* ]]; then
+        printf '  FIXED %s\n        now passes: make it a normal check in e2e/run.sh\n' "$1"
+    else
+        printf '  known %s\n        %s\n' "$1" "$4"
+    fi
+}
+
+# check NAME EXPECTED ACTUAL
+check() {
+    if [[ "$3" == "$2" ]]; then pass "$1"; else fail "$1" "expected '$2', got '$3'"; fi
+}
+
+# check_contains NAME NEEDLE HAYSTACK
+check_contains() {
+    if [[ "$3" == *"$2"* ]]; then pass "$1"; else fail "$1" "expected to find '$2' in: ${3:0:300}"; fi
+}
+
+# ---- curl helpers. Everything goes from the LAN device's address unless it says otherwise.
+
+# Status of a plain-HTTP request through the proxy.
+http_status() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 --interface "$DEVICE" -x "$PROXY" "$@"; }
+# Body of a plain-HTTP request through the proxy.
+http_body() { curl -s --max-time 10 --interface "$DEVICE" -x "$PROXY" "$@"; }
+# Where Squid redirects a blocked plain-HTTP request.
+http_location() { curl -s -o /dev/null -w '%{redirect_url}' --max-time 10 --interface "$DEVICE" -x "$PROXY" "$@"; }
+# The page a blocked plain-HTTP request ends on: Squid's redirect, followed straight to the
+# Pi as deploy/proxy.pac does (it sends 192.168.* direct).
+block_page() { curl -s --max-time 10 --interface "$DEVICE" "$(http_location "$1")"; }
+# Squid's answer to CONNECT host:port: 200 = tunnel open, 403 = denied by a rule,
+# 307 = denied by a list or Jev (deny_info turns the denial into a redirect).
+connect_status() {
+    curl -s -o /dev/null -w '%{http_connect}' --max-time 10 --interface "$DEVICE" -x "$PROXY" \
+        --proxytunnel "http://$1/"
+}
+# What came back through a CONNECT tunnel (the fake websites speak plain HTTP on 443).
+connect_body() { curl -s --max-time 10 --interface "$DEVICE" -x "$PROXY" --proxytunnel "http://$1/"; }
+
+decide() { curl -s --max-time 5 "$ENGINE/v1/decide?domain=$1"; }
+json() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {}, {"d": d}))' "$1"; }
+jev_calls() { curl -s --max-time 5 "$FAKE_JEV/calls" | json "d.get('$1', 0)"; }
+
+# The tag Squid logged for a domain's newest request, waiting up to 5 s for the log to catch up.
+squid_tag() {
+    local tag=""
+    for _ in $(seq 1 25); do
+        tag=$(awk -v d="$1" '$7 == d { t = $8 } END { print t }' "$WORK/log/access.log" 2>/dev/null)
+        [[ -n "$tag" ]] && break
+        sleep 0.2
+    done
+    printf '%s' "$tag"
+}
+
+# ---- Setup
+
+preflight() {
+    command -v squid >/dev/null || die "Squid isn't installed: run 'sudo e2e/setup.sh'"
+    command -v curl >/dev/null || die "curl isn't installed"
+    for addr in "$PI" "$DEVICE" "$ORIGIN"; do
+        ip -o addr show | grep -q "inet $addr/" || die "$addr isn't on this machine: run 'sudo e2e/setup.sh'"
+    done
+    [[ $(sysctl -n net.ipv4.ip_unprivileged_port_start) -le 80 || $(id -u) -eq 0 ]] \
+        || die "ports 80 and 443 need root: run 'sudo e2e/setup.sh'"
+    [[ -x "$REPO/.venv/bin/sentrypi-squid-enforcer" ]] || die "no .venv: run 'uv sync' first"
+    if curl -s -o /dev/null --max-time 1 "http://$PI:3128/" || curl -s -o /dev/null --max-time 1 "$ENGINE/healthz"; then
+        die "something already listens on port 3128 or 8080; stop it (sudo e2e/setup.sh stops the system's Squid)"
+    fi
+    if [[ $(id -u) -eq 0 ]]; then
+        # Squid won't run as root: it switches to $SQUID_USER, which must be able to start
+        # the helper from .venv and write its logs.
+        chmod 755 "$WORK"
+        runuser -u "$SQUID_USER" -- "$REPO/.venv/bin/sentrypi-squid-enforcer" --help >/dev/null 2>&1 || die \
+            "running as root, Squid switches to '$SQUID_USER', who can't run $REPO/.venv/bin/sentrypi-squid-enforcer
+    (or the Python it points to: $(readlink -f "$REPO/.venv/bin/python")).
+    Run e2e/run.sh as an ordinary user, or let '$SQUID_USER' reach those folders (for example: chmod o+x /root)."
+    fi
+}
+
+start() {
+    local name=$1; shift
+    "$@" >"$WORK/$name.log" 2>&1 &
+    PIDS+=($!)
+}
+
+wait_for() {
+    local what=$1 url=$2
+    for _ in $(seq 1 100); do
+        curl -s -o /dev/null --max-time 1 "$url" && return 0
+        sleep 0.1
+    done
+    die "$what didn't start; see $WORK/$what.log"
+}
+
+cleanup() {
+    if [[ -f "$WORK/squid.pid" ]]; then
+        squid -n "$SQUID_SERVICE" -f "$WORK/squid.conf" -k shutdown >/dev/null 2>&1
+        for _ in $(seq 1 50); do [[ -f "$WORK/squid.pid" ]] || break; sleep 0.1; done
+    fi
+    for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null; done
+    wait 2>/dev/null
+}
+trap cleanup EXIT
+
+write_lists() {
+    mkdir -p "$WORK/lists" "$WORK/squid-lists" "$WORK/state"
+    cat >"$WORK/lists/allow.txt" <<'EOF'
+# The fake Jev would block myallow.*: the allow list must win without asking it.
+myallow.e2e.test
+# Also on block.txt: the allow list beats the blocklist.
+both.e2e.test
+EOF
+    cat >"$WORK/lists/block.txt" <<'EOF'
+myblock.e2e.test
+# Covered by the line above; the builder must drop it or Squid refuses to start.
+ads.myblock.e2e.test
+both.e2e.test
+EOF
+    # Stands in for the last good HaGeZi download, so the builder runs with --offline.
+    cat >"$WORK/state/feed.txt" <<'EOF'
+# HaGeZi-style wildcard domains
+feed.e2e.test
+unfeed.e2e.test
+EOF
+}
+
+write_engine_conf() {
+    cat >"$WORK/engine.toml" <<EOF
+# The decision engine's config for the end-to-end test. Only what differs from the
+# defaults (and from deploy/config.example.toml) is here.
+[listen]
+api = "127.0.0.1:8080"
+block_page = "$PI:8080"
+
+[jev]
+provider = "fake"
+
+[jev.fake]
+base_url = "$FAKE_JEV"
+model = "fake/jev-e2e"
+key_env = "SENTRYPI_E2E_FAKE_KEY"
+
+[cache]
+path = "$WORK/cache.sqlite"
+
+[facts]
+# No DNS: nothing in the test may need the internet.
+cname_lookup = false
+
+[log]
+decisions = "$WORK/decisions.jsonl"
+
+[lists]
+source_dir = "$WORK/lists"
+output_dir = "$WORK/squid-lists"
+state_dir = "$WORK/state"
+squid_bin = "$WORK/bin/squid"
+change_log = "$WORK/list-changes.jsonl"
+EOF
+    # The list builder runs "squid -k parse" and "squid -k reconfigure"; point them at the test config.
+    mkdir -p "$WORK/bin"
+    printf '#!/bin/sh\nexec squid -n "%s" -f "%s" "$@"\n' "$SQUID_SERVICE" "$WORK/squid.conf" >"$WORK/bin/squid"
+    chmod +x "$WORK/bin/squid"
+}
+
+# The deployed squid.conf with its paths moved into $WORK. Every other line, including the
+# LAN range, the access rules, the helper settings and the block page addresses, is the
+# deployed one. Lines added at the end:
+#   pid_filename, hosts_file  so Squid runs unprivileged and finds the fake websites
+#   dns_nameservers 127.0.0.1 so no lookup leaves the machine (the hosts file answers)
+#   netdb_filename none       nothing written under /var/spool/squid
+#   cache_effective_user      only when run as root
+make_squid_conf() {
+    local conf="$WORK/squid.conf"
+    mkdir -p "$WORK/log"
+    [[ $(id -u) -eq 0 ]] && chown "$SQUID_USER" "$WORK/log"
+    sed -e "s#/etc/squid/sentrypi/#$WORK/squid-lists/#g" \
+        -e "s#/opt/sentrypi/\.venv/bin/#$REPO/.venv/bin/#g" \
+        -e "s#/var/log/squid/#$WORK/log/#g" \
+        -e "s#^coredump_dir .*#coredump_dir $WORK#" \
+        "$REPO/deploy/squid/squid.conf" >"$conf"
+    if grep -vE '^[[:space:]]*#' "$conf" | grep -E '/etc/|/opt/|/var/'; then
+        die "deploy/squid/squid.conf has a path make_squid_conf doesn't move (above); update e2e/run.sh"
+    fi
+    for d in "${DOMAINS[@]}"; do printf '%s %s\n' "$ORIGIN" "$d"; done >"$WORK/hosts"
+    {
+        echo
+        echo "# ---- Added by e2e/run.sh"
+        echo "pid_filename $WORK/squid.pid"
+        echo "hosts_file $WORK/hosts"
+        echo "dns_nameservers 127.0.0.1"
+        echo "netdb_filename none"
+        [[ $(id -u) -eq 0 ]] && echo "cache_effective_user $SQUID_USER"
+    } >>"$conf"
+}
+
+build_lists() { "$REPO/.venv/bin/sentrypi-hagezi-normal-updater" --config "$WORK/engine.toml" --offline "$@"; }
+
+setup() {
+    preflight
+    log "e2e: files in $WORK"
+    write_lists
+    write_engine_conf
+    make_squid_conf
+
+    start origin "$REPO/.venv/bin/python" "$REPO/e2e/origin.py" --address "$ORIGIN" --port 80 --port 443
+    start fake-jev "$REPO/.venv/bin/python" "$REPO/e2e/fake_jev.py" --listen "$FAKE_JEV_ADDR"
+    SENTRYPI_E2E_FAKE_KEY=fake-key-not-secret \
+        start engine "$REPO/.venv/bin/sentrypi-decision-engine" serve --config "$WORK/engine.toml"
+    ENGINE_PID=${PIDS[-1]}
+    wait_for origin "http://$ORIGIN/"
+    wait_for fake-jev "$FAKE_JEV/calls"
+    wait_for engine "$ENGINE/healthz"
+
+    build_lists --no-reload >"$WORK/lists-build.log" 2>&1 || die "list build failed; see $WORK/lists-build.log"
+    squid -n "$SQUID_SERVICE" -k parse -f "$WORK/squid.conf" >"$WORK/squid-parse.log" 2>&1 || {
+        grep -iE 'error|fatal|warning' "$WORK/squid-parse.log"
+        die "squid -k parse rejected the test config; see $WORK/squid-parse.log"
+    }
+    start squid squid -n "$SQUID_SERVICE" -N -d1 -f "$WORK/squid.conf"
+    for _ in $(seq 1 100); do
+        [[ $(curl -s -o /dev/null -w '%{http_code}' --max-time 1 --interface "$DEVICE" -x "$PROXY" "http://allowed.e2e.test/") == 200 ]] && return 0
+        sleep 0.2
+    done
+    tail -20 "$WORK/squid.log"
+    die "Squid didn't start; see $WORK/squid.log"
+}
+
+# ---- Tests
+
+test_squid_rules() {
+    log "Squid's access rules"
+    check "a device outside the LAN range is refused" 403 \
+        "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --interface 127.0.0.1 -x "$PROXY" http://allowed.e2e.test/)"
+    check "CONNECT to a port other than 443 is refused" 403 "$(connect_status allowed.e2e.test:8443)"
+    check "plain HTTP to a private address is refused" 403 "$(http_status http://192.168.4.1/)"
+    check "an ordinary site is allowed over HTTP" 200 "$(http_status http://allowed.e2e.test/)"
+    check_contains "the site's own page comes back" "sentrypi-e2e-origin allowed.e2e.test" "$(http_body http://allowed.e2e.test/)"
+    check "an ordinary site is allowed through a CONNECT tunnel" 200 "$(connect_status allowed.e2e.test:443)"
+    check_contains "the tunnel reaches the site" "sentrypi-e2e-origin allowed.e2e.test:443" "$(connect_body allowed.e2e.test:443)"
+    check_contains "a LAN device reaches the block page on the Pi directly" "This site is blocked on this network" \
+        "$(curl -s --max-time 10 --interface "$DEVICE" "http://$PI:8080/blocked/list?d=example.com")"
+    known "a device set to use the proxy for everything reaches the block page through it" \
+        "This site is blocked on this network" "$(http_body "http://$PI:8080/blocked/list?d=example.com")" \
+        "Squid refuses it: 'deny !Safe_ports' comes before the block page rule, and 8080 isn't a safe port"
+}
+
+test_lists() {
+    log "Lists (Squid alone, no helper)"
+    local built
+    built=$(cat "$WORK/squid-lists/block.squid")
+    check_contains "the builder wrote the blocklist" ".myblock.e2e.test" "$built"
+    if [[ "$built" != *".ads.myblock.e2e.test"* ]]; then
+        pass "the builder dropped the entry its parent covers"
+    else
+        fail "the builder dropped the entry its parent covers" "block.squid still lists .ads.myblock.e2e.test"
+    fi
+
+    check "your blocklist redirects plain HTTP to the list block page" \
+        "http://$PI:8080/blocked/list?d=myblock.e2e.test" "$(http_location http://myblock.e2e.test/)"
+    check_contains "the list block page explains the block" "on one of the blocklists" "$(block_page http://myblock.e2e.test/)"
+    check "your blocklist covers subdomains over CONNECT (Squid answers 307)" 307 "$(connect_status ads.myblock.e2e.test:443)"
+    check "the feed blocks over CONNECT" 307 "$(connect_status feed.e2e.test:443)"
+    check "the feed covers subdomains over plain HTTP" \
+        "http://$PI:8080/blocked/list?d=www.feed.e2e.test" "$(http_location http://www.feed.e2e.test/)"
+    check "your allow list beats Jev" 200 "$(http_status http://myallow.e2e.test/)"
+    check "your allow list beats your blocklist" 200 "$(http_status http://both.e2e.test/)"
+    check "listed domains never reach the helper (no tag in Squid's log)" "-" "$(squid_tag myblock.e2e.test)"
+    local asked=0
+    for d in myallow.e2e.test myblock.e2e.test ads.myblock.e2e.test both.e2e.test feed.e2e.test www.feed.e2e.test; do
+        asked=$((asked + $(jev_calls "$d")))
+    done
+    check "Jev was never asked about a listed domain" 0 "$asked"
+
+    check "a feed domain is blocked before it goes on the allow list" 307 "$(connect_status unfeed.e2e.test:443)"
+    echo "unfeed.e2e.test" >>"$WORK/lists/allow.txt"
+    if build_lists >>"$WORK/lists-build.log" 2>&1; then
+        pass "the list builder checks the new lists with Squid and reloads it"
+    else
+        fail "the list builder checks the new lists with Squid and reloads it" "see $WORK/lists-build.log"
+    fi
+    local code=""
+    for _ in $(seq 1 25); do
+        code=$(connect_status unfeed.e2e.test:443)
+        [[ $code == 200 ]] && break
+        sleep 0.2
+    done
+    check "after the reload, the allow list lets it through" 200 "$code"
+}
+
+test_jev() {
+    log "Helper and decision engine, with the fake Jev"
+    check "Jev's block sends plain HTTP to the AI block page" \
+        "http://$PI:8080/blocked/ai?d=ads.e2e.test" "$(http_location http://ads.e2e.test/)"
+    check_contains "the AI block page gives Jev's reason" "Advertising or tracking" "$(block_page http://ads.e2e.test/)"
+    check_contains "Squid logs the helper's tag" "jev:block:" "$(squid_tag ads.e2e.test)"
+    check "a likely malware site is refused over CONNECT" 307 "$(connect_status malware.e2e.test:443)"
+    check "infrastructure is allowed" 200 "$(connect_status cdn.e2e.test:443)"
+    check_contains "Squid logs the allow" "jev:allow:" "$(squid_tag cdn.e2e.test)"
+}
+
+test_cache() {
+    log "Cache"
+    check "a new site is allowed" 200 "$(http_status http://cached.e2e.test/)"
+    check "and again" 200 "$(http_status http://cached.e2e.test/)"
+    check "the engine answers it from its cache" True "$(decide cached.e2e.test | json 'd["cached"]')"
+    check "Jev was asked about it once" 1 "$(jev_calls cached.e2e.test)"
+}
+
+test_fail_open() {
+    log "Failing open"
+    local t
+    t=$(curl -s -o /dev/null -w '%{http_code} %{time_total}' --max-time 10 --interface "$DEVICE" -x "$PROXY" http://slow.e2e.test/)
+    check "a slow Jev answer lets the site through" 200 "${t% *}"
+    check_contains "after the 0.8 s budget" "failopen:timeout" "$(squid_tag slow.e2e.test)"
+    if python3 -c "import sys; sys.exit(not float(sys.argv[1]) < 1.4)" "${t#* }"; then
+        pass "within the budget, not Jev's 1.5 s (took ${t#* } s)"
+    else
+        fail "within the budget, not Jev's 1.5 s" "took ${t#* } s"
+    fi
+    sleep 1.2
+    check "the late answer still reaches the cache" "block True" \
+        "$(decide slow.e2e.test | json 'd["verdict"] + " " + str(d["cached"])')"
+
+    check "a Jev that never answers lets the site through" 200 "$(http_status http://hang.e2e.test/)"
+    check_contains "with a timeout tag" "failopen:timeout" "$(squid_tag hang.e2e.test)"
+    # Let the hung call reach its 3 s timeout, then a good answer resets the breaker's count.
+    sleep 2.5
+    check "a good answer after that" 200 "$(http_status http://allowed2.e2e.test/)"
+
+    log "Circuit breaker"
+    local n
+    for n in 1 2 3 4 5; do
+        check "Jev error $n of 5 lets the site through" 200 "$(http_status "http://error$n.e2e.test/")"
+    done
+    check_contains "with a failopen tag" "failopen:" "$(squid_tag error5.e2e.test)"
+    check "five errors in a row open the breaker" open "$(curl -s "$ENGINE/healthz" | json 'd["breaker"]')"
+    check "with the breaker open, a new site is let through" 200 "$(http_status http://error6.e2e.test/)"
+    check "without asking Jev" "failopen:breaker 0" "$(squid_tag error6.e2e.test) $(jev_calls error6.e2e.test)"
+
+    log "Decision engine down"
+    kill "$ENGINE_PID" 2>/dev/null
+    wait "$ENGINE_PID" 2>/dev/null
+    check "with the engine stopped, a new site is let through" 200 "$(http_status http://down.e2e.test/)"
+    check_contains "with the helper's refused tag" "failopen:refused" "$(squid_tag down.e2e.test)"
+}
+
+setup
+test_squid_rules
+test_lists
+test_jev
+test_cache
+test_fail_open
+
+log ""
+log "e2e: $PASSED passed, $FAILED failed, $KNOWN known issue(s). Logs and configs: $WORK"
+if ((FAILED)); then
+    printf '  failed: %s\n' "${FAILURES[@]}"
+    for f in squid engine fake-jev; do
+        log "---- last lines of $f.log"
+        tail -15 "$WORK/$f.log"
+    done
+    log "---- last lines of Squid's access.log"
+    tail -15 "$WORK/log/access.log" 2>/dev/null
+    exit 1
+fi

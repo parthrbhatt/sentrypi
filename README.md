@@ -27,6 +27,16 @@ uv run sentrypi-decision-engine serve --config deploy/config.example.toml
 
 Nothing in the tests needs a Pi, Squid or an API key: Jev and Squid are faked. GitHub Actions runs the same tests on every pull request and every push to `main`.
 
+An end-to-end test also runs there: real Squid with `deploy/squid/squid.conf`, the helper, the decision engine and the list builder, with a fake Jev and fake websites, so it needs no internet and no key. Each check is one curl through the proxy. To run it yourself on a throwaway Ubuntu or Debian machine (it adds addresses to the loopback interface):
+
+```sh
+sudo e2e/setup.sh
+uv sync
+e2e/run.sh
+```
+
+[docs/design.md](docs/design.md#automated-end-to-end-test) says what it covers.
+
 ## What's in `deploy/`
 
 | File | Goes to |
@@ -214,14 +224,14 @@ Expect `0 ERR log=...` and `1 OK log=...`, in either order. (`known-bad.example`
 | `curl -x http://192.168.4.2:3128 -sI http://example.com` | 200 |
 | `curl -x http://192.168.4.2:3128 -sI https://example.com:8443` | 403: CONNECT only to 443 |
 | `curl -x http://192.168.4.2:3128 -sI http://192.168.4.1/` | 403: private address |
-| `curl -x http://192.168.4.2:3128 -sI https://<a domain on your block list>` | curl reports the CONNECT tunnel failed with 403 |
+| `curl -x http://192.168.4.2:3128 -sI https://<a domain on your block list>` | curl reports the CONNECT tunnel failed: Squid answers 307, because `deny_info` turns the denial into a redirect |
 | `curl -x http://192.168.4.2:3128 -sI http://<a domain on your block list>` | 302 to `http://192.168.4.2:8080/blocked/list?d=...` |
 
 After each, `sudo tail /var/log/squid/access.log` should show the domain and the tag. For the CONNECT lines, check that the logged domain is the bare host, with no `:443`, which confirms `%>rd` on this Squid version.
 
 ### 3. Blocklists
 
-- `curl -x http://192.168.4.2:3128 -sI https://doubleclick.net` and `https://ad.doubleclick.net` both fail with 403 once the feed is loaded. That confirms a leading dot matches subdomains for CONNECT. The log tag is empty, because no helper was asked.
+- `curl -x http://192.168.4.2:3128 -sI https://doubleclick.net` and `https://ad.doubleclick.net` both fail once the feed is loaded (Squid answers the CONNECT with 307). That confirms a leading dot matches subdomains for CONNECT. The log tag is empty, because no helper was asked.
 - Add `doubleclick.net` to `/etc/sentrypi/lists/allow.txt`, run `sudo sentrypi-hagezi-normal-updater`, and the same curl succeeds. Take it out again afterwards.
 - Put both `example.com` and `ads.example.com` in `block.txt` and run `sudo sentrypi-hagezi-normal-updater`: Squid must still be running (`systemctl status squid`), which proves the builder removes overlaps. Take them out again.
 - Feed the builder a bad download: set `feed_url` in `config.toml` to a small file such as `https://raw.githubusercontent.com/hagezi/dns-blocklists/main/README.md` and run `sudo sentrypi-hagezi-normal-updater`. It must log that the feed was rejected, keep the previous `feed.squid` and leave Squid running. Put `feed_url` back.
