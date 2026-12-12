@@ -36,7 +36,7 @@ The repo is a **uv workspace**. Each folder under `src/` is its own small Python
 ```
 AGENTS.md                         this file
 docs/design.md                    the phase one design: the source of truth
-.github/workflows/tests.yml       CI: runs every test on each pull request and push to main
+.github/workflows/tests.yml       CI: pytest, and the e2e test through real Squid, on each pull request and push to main
 README.md                         what it is, Pi install steps, on-device test plan
 pyproject.toml                    the workspace: lists the projects, dev tools, pytest settings
 uv.lock                           pinned versions for every project; commit it with any dependency change
@@ -53,6 +53,9 @@ src/
       builder.py, cli.py          builds Squid's lists, daily
 deploy/                           squid.conf, systemd units, config and secrets examples
 tests/                            repo-wide checks: layout rules, deploy files
+e2e/                              end-to-end test through real Squid (not part of pytest)
+  setup.sh, run.sh                one-time machine setup (as root), then the test itself
+  fake_jev.py, origin.py          a fake Jev and fake websites, so it needs no internet or key
 ```
 
 Each project keeps its tests in its own `tests/` folder. Tests run on any laptop or CI, with no Pi, no network and no API key.
@@ -78,9 +81,19 @@ uv run sentrypi-squid-enforcer --help
 uv run sentrypi-hagezi-normal-updater --help
 ```
 
-Tests must not need a Raspberry Pi, Squid, internet access or a real API key. Jev is always mocked in tests. If a test needs the network, it's the wrong test.
+The pytest tests must not need a Raspberry Pi, Squid, internet access or a real API key. Jev is always mocked in tests. If a test needs the network, it's the wrong test.
 
-CI runs the same `uv sync --locked` and `uv run pytest` on Python 3.14 for every pull request and every push to `main` (`.github/workflows/tests.yml`). Merge only when that check is green. `--locked` also fails it when `uv.lock` is out of date, so run `uv lock` and commit the lock with any dependency change.
+The end-to-end test in `e2e/` is the one place real Squid runs. It still needs no internet or API key: Jev is `e2e/fake_jev.py` and the websites are `e2e/origin.py`. It changes the machine (it installs Squid and adds addresses to the loopback interface), so run it on a CI runner or your own container, not on a laptop or the Pi:
+
+```sh
+sudo e2e/setup.sh       # once per machine: installs Squid, stops the system's Squid, adds test addresses
+uv sync
+e2e/run.sh              # every check is one curl; logs and configs stay in the folder it prints
+```
+
+Run it after changing `deploy/squid/squid.conf`, the helper, or how the engine decides or fails open. Its Squid config is the deployed file with only the paths moved, so a new path in squid.conf needs a matching line in `make_squid_conf` in `e2e/run.sh` (the script stops and says so). If you're root, Squid switches to the `proxy` user, which must be able to run `.venv/bin/sentrypi-squid-enforcer`; the script says which folder blocks it. A `known` line in its output is an issue already reported, which doesn't fail the run; `FIXED` means it now passes and should become a normal check.
+
+CI runs the same `uv sync --locked` and `uv run pytest` on Python 3.14 for every pull request and every push to `main` (`.github/workflows/tests.yml`), and the `e2e-tests` job runs `e2e/setup.sh` and `e2e/run.sh` beside it. Merge only when both checks are green. `--locked` also fails it when `uv.lock` is out of date, so run `uv lock` and commit the lock with any dependency change.
 
 ## Coding conventions
 

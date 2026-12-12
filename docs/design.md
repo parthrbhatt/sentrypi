@@ -611,14 +611,14 @@ printf '0 example.com\n1 known-bad.example\n' | \
 | `curl -x http://192.168.4.2:3128 -sI http://example.com` | 200 |
 | `curl -x http://192.168.4.2:3128 -sI https://example.com:8443` | 403: CONNECT only to 443 |
 | `curl -x http://192.168.4.2:3128 -sI http://192.168.4.1/` | 403: private address |
-| `curl -x http://192.168.4.2:3128 -sI https://<a domain on your block list>` | curl reports the CONNECT tunnel failed with 403 |
+| `curl -x http://192.168.4.2:3128 -sI https://<a domain on your block list>` | curl reports the CONNECT tunnel failed: Squid answers 307, because `deny_info` turns the denial into a redirect |
 | `curl -x http://192.168.4.2:3128 -sI http://<a domain on your block list>` | 302 to `http://192.168.4.2:8080/blocked/list?d=...` |
 
 After each, `tail /var/log/squid/access.log` should show the domain and the tag. For the CONNECT lines, check that the logged domain is the bare host, which confirms `%>rd` on this Squid version.
 
 **Blocklist checks**
 
-- `curl -x http://192.168.4.2:3128 -sI https://doubleclick.net` and `https://ad.doubleclick.net` both fail with 403 once the feed is loaded, which confirms the leading-dot subdomain match for CONNECT. The log tag is empty, because no helper was asked.
+- `curl -x http://192.168.4.2:3128 -sI https://doubleclick.net` and `https://ad.doubleclick.net` both fail once the feed is loaded (Squid answers the CONNECT with 307), which confirms the leading-dot subdomain match for CONNECT. The log tag is empty, because no helper was asked.
 - Add a feed domain to `allow.txt`, run `sudo sentrypi-hagezi-normal-updater`, and the same curl succeeds.
 - Put both `example.com` and `ads.example.com` in `block.txt` and run the builder: Squid must still start, which proves the builder removes overlaps.
 - Feed the builder a tiny or corrupt download: it must keep the previous list and leave Squid running.
@@ -643,6 +643,22 @@ On a Mac, the same flags work with `/Applications/Google Chrome.app/Contents/Mac
 **5. Resource use**
 
 After a day of traffic, check `systemctl status squid sentrypi-decision-engine` and `squidclient mgr:info`. One reported Squid 4 setup with caching off used about 11 MB after boot and 23 MB after an hour, so expect tens of megabytes.
+
+### Automated end-to-end test
+
+Most of the plan above also runs on every pull request, in the `e2e-tests` job, and anyone can run it on a throwaway Ubuntu or Debian machine with `sudo e2e/setup.sh`, `uv sync` and `e2e/run.sh`. It needs no Pi, no internet and no API key, and each check is one curl through the proxy or one look at what Squid or the engine recorded.
+
+- **Squid** is the distribution's Squid 6, run unprivileged with `deploy/squid/squid.conf` itself. The script moves its file paths into a temporary folder and adds five lines at the end: a PID file, a hosts file that points every test domain at the fake websites, `dns_nameservers 127.0.0.1` so no lookup leaves the machine, `netdb_filename none`, and `cache_effective_user` only when run as root. The LAN range, access rules, helper settings, block page addresses and log format are the deployed ones; the script stops if the deployed file gains a path it doesn't move.
+- **Addresses:** `e2e/setup.sh` puts 192.168.4.2 (the Pi), 192.168.4.20 (a device) and 198.18.0.10 (the fake websites, a benchmarking range that isn't private) on the loopback interface, so the deployed addresses work unchanged. The fake websites answer plain HTTP on ports 80 and 443; CONNECT tests use `curl --proxytunnel` with an `http://` URL on port 443.
+- **Jev** is `e2e/fake_jev.py`, a small server that answers TypeSafe's `POST /v1/systemone` like OpenRouter, chosen by the host's first label (`ads.*` blocked, `cdn.*` infrastructure, `slow.*` answers after 1.5 s, `hang.*` never in time, `error.*` fails). The engine reaches it through an ordinary `[jev.fake]` provider table, so no code knows it's a test.
+- **Lists** are built by the real `sentrypi-hagezi-normal-updater --offline` from small allow, block and feed files, and one test edits `allow.txt` and runs it again, so `squid -k parse` and `squid -k reconfigure` run for real.
+
+It checks: refusing clients outside the LAN, CONNECT to ports other than 443 and private addresses; allowed sites over HTTP and CONNECT; the allow list beating the blocklist and Jev, subdomain matches, overlap removal, and that listed domains reach neither the helper nor Jev; Jev's blocks and allows reaching Squid with their log tags and the block page reasons; the engine's cache; failing open on a slow Jev, a silent Jev and a stopped engine; the late answer reaching the cache; and the circuit breaker opening after five errors. It doesn't cover HTTPS to real sites, the queue overflow check, Chrome, memory, or anything specific to the Pi.
+
+Two things it found about the deployed config:
+
+- A blocked CONNECT gets 307, not 403, because `deny_info` turns the denial into a redirect. The request still fails as it should; the expected results above now say 307.
+- A device whose proxy setting sends everything through Squid, such as the Chrome profile in step 4, gets Squid's own error page instead of the block page, because `http_access deny !Safe_ports` comes before the block page rule and 8080 isn't a safe port. Devices using `deploy/proxy.pac` aren't affected, since it sends 192.168.* direct. The test reports this as a known issue rather than a failure, and squid.conf is unchanged until it's decided whether to move the block page rule up.
 
 ## Risks and decisions
 
