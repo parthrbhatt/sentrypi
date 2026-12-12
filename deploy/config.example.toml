@@ -6,7 +6,7 @@
 [listen]
 # The API the Squid helper calls. Keep it on 127.0.0.1.
 api = "127.0.0.1:8080"
-# The block page, on the Pi's LAN address. Change 192.168.4.2 to your Pi's reserved address,
+# The block page, on the Pi's LAN address. Change 192.168.4.2 to the fixed address you reserved for the Pi,
 # the same one used in squid.conf. Only the block pages are served here. Empty turns it off.
 block_page = "192.168.4.2:8080"
 
