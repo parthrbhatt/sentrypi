@@ -19,7 +19,7 @@ p.small {{ color: #666; font-size: 0.9rem; }}
 <h1>This site is blocked on this network</h1>
 <p><code>{domain}</code></p>
 <p><strong>Why:</strong> {reason}</p>
-<p>If this looks like a mistake, ask whoever looks after SentryPi to add <code>{domain}</code> to the allow list.</p>
+<p>If this looks like a mistake, ask whoever looks after SentryPi to add <code>{domain}</code> to the {allow_list}.</p>
 <p class="small">SentryPi decides by the site's name only. It never reads what you send or receive.</p>
 </body>
 </html>
@@ -27,7 +27,9 @@ p.small {{ color: #666; font-size: 0.9rem; }}
 
 LIST_REASON = "It's on one of the blocklists: your own, or the public list of ad, tracker and malware sites."
 UNKNOWN_REASON = "SentryPi's AI check decided to block it."
+IP_REASON = ("It was visited by its IP address instead of a name, so SentryPi can't check it. "
+             "Visits by bare IP address are blocked unless the address is on the IP allow list.")
 
 
-def render(domain: str, reason: str) -> str:
-    return _PAGE.format(domain=escape(domain[:253]), reason=escape(reason))
+def render(domain: str, reason: str, allow_list: str = "allow list") -> str:
+    return _PAGE.format(domain=escape(domain[:253]), reason=escape(reason), allow_list=escape(allow_list))

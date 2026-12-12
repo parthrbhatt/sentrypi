@@ -8,6 +8,7 @@ Listens on 127.0.0.1:8080 for the API, and on the Pi's LAN address for the block
     GET  /metrics              Prometheus counters
     GET  /blocked/list?d=…     block page for a list block (also on the LAN address)
     GET  /blocked/ai?d=…       block page for a Jev block (also on the LAN address)
+    GET  /blocked/ip?d=…       block page for a visit by bare IP address (also on the LAN address)
 """
 
 import asyncio
@@ -72,19 +73,22 @@ async def blocked(request: web.Request) -> web.Response:
         domain = normalise(raw).name
     except ValueError:
         domain = raw
+    allow_list = "allow list"
     if kind == "list":
         reason = blockpage.LIST_REASON
+    elif kind == "ip":
+        reason, allow_list = blockpage.IP_REASON, "IP allow list"
     else:
         cached = request.app[DECIDER].cache.get(domain)
         reason = cached.reason if cached is not None and cached.verdict == "block" else blockpage.UNKNOWN_REASON
-    html = blockpage.render(domain or "this site", reason)
+    html = blockpage.render(domain or "this site", reason, allow_list)
     return web.Response(text=html, content_type="text/html", charset="utf-8", status=403,
                         headers={"Cache-Control": "no-store"})
 
 
 def _add_block_routes(app: web.Application) -> None:
     app.router.add_get("/blocked", blocked)
-    app.router.add_get("/blocked/{kind:list|ai}", blocked)
+    app.router.add_get("/blocked/{kind:list|ai|ip}", blocked)
 
 
 def api_app(cfg: Config, decider: Decider) -> web.Application:

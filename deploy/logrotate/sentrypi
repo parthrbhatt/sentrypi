@@ -1,5 +1,5 @@
 # /etc/logrotate.d/sentrypi
-# Keep 30 days. The service and the list builder open the file for each line they write,
+# SentryPi's own logs: keep 30 days. The service and the list builder open the file for each line they write,
 # so a rotated file needs no signal and the next write starts a new one.
 /var/log/sentrypi/*.jsonl {
     daily
@@ -9,4 +9,17 @@
     compress
     delaycompress
     nocreate
+}
+
+# Squid's bare-IP log, read to build allow-ip.txt. It has its own folder because the Squid
+# package rotates /var/log/squid/*.log daily and keeps two days; this keeps eight weeks.
+# copytruncate: Squid keeps the file open and appends, so it needs no signal.
+/var/log/squid/bare-ip/bare-ip.log {
+    weekly
+    rotate 8
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
 }

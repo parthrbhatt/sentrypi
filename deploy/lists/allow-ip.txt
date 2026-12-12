@@ -1,0 +1,7 @@
+# /etc/sentrypi/lists/allow-ip.txt
+# IP addresses that may be visited directly, by address instead of a name, once [lists]
+# bare_ip in config.toml is "block". One address or range per line, such as 203.0.113.7,
+# 198.51.100.0/24 or 2001:db8::/32. Build it from a week of log-only mode:
+#   /opt/sentrypi/deploy/bare-ip-report.sh
+# then run `sudo sentrypi-hagezi-normal-updater` after editing.
+# 203.0.113.7

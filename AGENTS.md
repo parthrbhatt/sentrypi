@@ -28,6 +28,7 @@ These were decided on purpose. Don't swap, "improve" or work around them in a pu
 8. **Jev provider is a config setting.** One code path through `typesafe-sdk` with a configurable base URL. **OpenRouter is the default**; Vercel AI Gateway and TypeSafe direct are alternatives. Switching provider must never need a code change.
 9. **The block page only explains the block.** No unblock button. Unblocking is an edit to the allow list.
 10. **Thresholds, TTLs, blocked categories and the household policy text live in config**, with a `policy_version` written into every decision log line.
+11. **Visits by bare IP address are Squid's job.** They're blocked unless the address is on the IP allow list (`allow-ip.txt`), with `[lists] bare_ip = "log"` (log only, the default) or `"block"`. The list builder writes the mode into `bare-ip.conf`, which squid.conf includes; every bare-IP visit not on the list goes to `/var/log/squid/bare-ip/bare-ip.log`. No threat IP feed and no Jev calls for IPs.
 
 ## Repo layout
 

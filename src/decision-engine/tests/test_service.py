@@ -60,6 +60,15 @@ async def test_block_page_explains_and_escapes(aiohttp_client, tmp_path):
     assert "blocklists" in html
 
 
+async def test_ip_block_page_points_at_the_ip_allow_list(aiohttp_client, tmp_path):
+    client, _ = await client_for(aiohttp_client, tmp_path, page=True)
+    r = await client.get("/blocked/ip", params={"d": "203.0.113.7"})
+    html = await r.text()
+    assert r.status == 403
+    assert "<code>203.0.113.7</code>" in html
+    assert "by its IP address" in html and "to the IP allow list" in html
+
+
 async def test_lan_app_serves_only_the_block_page(aiohttp_client, tmp_path):
     client, _ = await client_for(aiohttp_client, tmp_path, page=True)
     assert (await client.get("/blocked/list", params={"d": "x.com"})).status == 403

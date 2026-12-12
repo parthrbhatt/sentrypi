@@ -24,8 +24,9 @@ def test_secrets_example_holds_only_placeholders():
 
 def test_squid_conf_uses_the_built_lists_and_the_helper():
     conf = (DEPLOY / "squid" / "squid.conf").read_text()
-    for name in ("allow", "block", "feed"):
+    for name in ("allow", "block", "feed", "allow-ip"):
         assert f'"/etc/squid/sentrypi/{name}.squid"' in conf
+    assert "\ninclude /etc/squid/sentrypi/bare-ip.conf\n" in conf
     assert "/opt/sentrypi/.venv/bin/sentrypi-squid-enforcer --service http://127.0.0.1:8080" in conf
 
 
@@ -47,3 +48,18 @@ def test_deploy_files_name_commands_that_exist():
     files = [DEPLOY / "squid" / "squid.conf", *(DEPLOY / "systemd").iterdir(), root / "README.md"]
     used = {cmd for path in files for cmd in re.findall(r"/opt/sentrypi/\.venv/bin/([\w-]+)", path.read_text())}
     assert used and used <= scripts, used - scripts
+
+
+def test_bare_ip_rule_names_match_squid_conf():
+    from sentrypi_hagezi_normal_updater.builder import BARE_IP_CONF
+
+    conf = (DEPLOY / "squid" / "squid.conf").read_text()
+    lines = conf.splitlines()
+    assert "acl ip_literal dstdom_regex" in conf and "deny_info" in conf and "blocked/ip?d=%H ip_literal" in conf
+    # The included rule comes after the IP allow rule and before the blocklists and Jev.
+    order = [lines.index(x) for x in ("http_access allow localnet ip_literal my_allow_ip",
+                                       "include /etc/squid/sentrypi/bare-ip.conf",
+                                       "http_access deny my_block", "http_access deny ai_blocked")]
+    assert order == sorted(order)
+    assert [line for line in BARE_IP_CONF["block"] if not line.startswith("#")] == ["http_access deny ip_literal"]
+    assert all(line.startswith("#") for line in BARE_IP_CONF["log"])

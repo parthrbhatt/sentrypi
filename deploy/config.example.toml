@@ -93,3 +93,9 @@ squid_bin = "squid"
 # "reconfigure" (falls back to a restart if it fails) or "restart"
 reload = "reconfigure"
 change_log = "/var/log/sentrypi/list-changes.jsonl"
+# Visits by bare IP address instead of a name, such as http://203.0.113.7/. No list or Jev
+# can judge those. "log": each one not on allow-ip.txt is logged to
+# /var/log/squid/bare-ip/bare-ip.log and let through. "block": it is refused. Start with
+# "log" for a week, put what should work on allow-ip.txt, then switch to "block" and run
+# `sudo sentrypi-hagezi-normal-updater`.
+bare_ip = "log"

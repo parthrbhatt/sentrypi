@@ -10,12 +10,16 @@ lists: this builds clean ones.
    entry already covered by a parent domain, add the leading dot, sort.
 3. Write allow.squid, block.squid and feed.squid. An empty list gets ".invalid", so Squid
    never sees an empty ACL.
-4. Swap them in and run `squid -k parse`; if it fails, put the old files back and stop.
-5. Run `squid -k reconfigure`; if that fails, or config says so, restart Squid instead.
+4. Write allow-ip.squid from your allow-ip.txt (IP addresses and ranges), and bare-ip.conf,
+   which squid.conf includes: empty in log-only mode, the rule that blocks visits by bare
+   IP address when [lists] bare_ip is "block".
+5. Swap them in and run `squid -k parse`; if it fails, put the old files back and stop.
+6. Run `squid -k reconfigure`; if that fails, or config says so, restart Squid instead.
 
 Changes to your own allow and block lists are logged, one JSON line per run.
 """
 
+import ipaddress
 import json
 import logging
 import os
@@ -35,6 +39,21 @@ log = logging.getLogger(__name__)
 
 LISTS = ("allow", "block", "feed")
 EMPTY = ".invalid"
+# An empty allow-ip list gets this documentation address (RFC 5737), never on the internet,
+# so Squid never sees an empty ACL.
+EMPTY_IP = "192.0.2.255"
+# squid.conf includes this file at the place where visits by bare IP address are blocked.
+BARE_IP_CONF = {
+    "log": [
+        "# Written by sentrypi-hagezi-normal-updater from [lists] bare_ip in /etc/sentrypi/config.toml.",
+        "# Log-only mode: visits by bare IP address are logged to bare-ip.log and not blocked.",
+    ],
+    "block": [
+        "# Written by sentrypi-hagezi-normal-updater from [lists] bare_ip in /etc/sentrypi/config.toml.",
+        "# Blocking mode: visits by bare IP address not on allow-ip.txt are refused.",
+        "http_access deny ip_literal",
+    ],
+}
 MAX_FEED_BYTES = 64 * 1024 * 1024
 
 
@@ -67,6 +86,34 @@ def parse_domains(lines: Iterable[str]) -> Parsed:
     return Parsed(domains, total, invalid)
 
 
+@dataclass
+class ParsedIPs:
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network]
+    invalid: list[tuple[int, str]]
+
+
+def parse_ips(lines: Iterable[str]) -> ParsedIPs:
+    """IP addresses and ranges (203.0.113.7, 198.51.100.0/24, 2001:db8::/32), merged."""
+    networks = []
+    invalid: list[tuple[int, str]] = []
+    for n, line in enumerate(lines, 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(line.strip("[]"), strict=False))
+        except ValueError:
+            invalid.append((n, line))
+    merged = [*ipaddress.collapse_addresses(n for n in networks if n.version == 4),
+              *ipaddress.collapse_addresses(n for n in networks if n.version == 6)]
+    return ParsedIPs(merged, invalid)
+
+
+def ip_lines(networks: Iterable[ipaddress.IPv4Network | ipaddress.IPv6Network]) -> list[str]:
+    lines = [str(n.network_address) if n.num_addresses == 1 else str(n) for n in networks]
+    return lines or [EMPTY_IP]
+
+
 def remove_overlaps(domains: Iterable[str]) -> list[str]:
     """Drop every domain whose parent is also listed. Returns the rest, sorted."""
     kept: set[str] = set()
@@ -86,7 +133,7 @@ def read_squid_file(path: Path) -> set[str]:
     if not path.exists():
         return set()
     return {line.strip().lstrip(".") for line in path.read_text().splitlines()
-            if line.strip() and line.strip() != EMPTY}
+            if line.strip() and line.strip() not in (EMPTY, EMPTY_IP)}
 
 
 def fetch_feed(url: str, dest: Path) -> None:
@@ -133,6 +180,15 @@ class Builder:
             log.warning("%s line %d isn't a domain name, skipped: %s", path, n, line)
         return parsed.domains
 
+    def _own_ips(self) -> list[str]:
+        path = self.src / "allow-ip.txt"
+        if not path.exists():
+            return ip_lines([])
+        parsed = parse_ips(path.read_text(encoding="utf-8").splitlines())
+        for n, line in parsed.invalid:
+            log.warning("%s line %d isn't an IP address or range, skipped: %s", path, n, line)
+        return ip_lines(parsed.networks)
+
     def _feed(self, download: bool) -> set[str] | None:
         """The feed's domains, or None to keep the current feed.squid as it is."""
         if download:
@@ -177,46 +233,54 @@ class Builder:
 
     def build(self, download: bool = True, reload: bool = True) -> int:
         self.out.mkdir(parents=True, exist_ok=True)
-        lists: dict[str, set[str] | None] = {
+        domains: dict[str, set[str] | None] = {
             "allow": self._own("allow"),
             "block": self._own("block"),
             "feed": self._feed(download),
         }
-        staged: list[str] = []
-        for name, domains in lists.items():
-            if domains is None and (self.out / f"{name}.squid").exists():
+        # file name -> its lines
+        files: dict[str, list[str]] = {}
+        for name, found in domains.items():
+            if found is None and (self.out / f"{name}.squid").exists():
                 continue
-            lines = squid_lines(domains or set())
-            new = self.out / f"{name}.squid.new"
+            files[f"{name}.squid"] = squid_lines(found or set())
+        files["allow-ip.squid"] = self._own_ips()
+        files["bare-ip.conf"] = BARE_IP_CONF[self.cfg.bare_ip]
+        staged: list[str] = []
+        for fname, lines in files.items():
+            new = self.out / f"{fname}.new"
             new.write_text("\n".join(lines) + "\n", encoding="utf-8")
             new.chmod(0o644)
-            staged.append(name)
-            log.info("%s.squid: %d entries", name, 0 if lines == [EMPTY] else len(lines))
+            staged.append(fname)
+            if fname.endswith(".squid"):
+                empty = lines in ([EMPTY], [EMPTY_IP])
+                log.info("%s: %d entries", fname, 0 if empty else len(lines))
+        log.info("visits by bare IP address: %s", "blocked" if self.cfg.bare_ip == "block" else "logged only")
 
-        for name in ("allow", "block"):
+        for name in ("allow", "block", "allow-ip"):
             self._log_changes(name, read_squid_file(self.out / f"{name}.squid"),
                               read_squid_file(self.out / f"{name}.squid.new"))
 
         # Swap in, keeping the old files until Squid accepts the new ones.
-        for name in staged:
-            live, old = self.out / f"{name}.squid", self.out / f"{name}.squid.old"
+        for fname in staged:
+            live, old = self.out / fname, self.out / f"{fname}.old"
             if live.exists():
                 shutil.copy2(live, old)
-            (self.out / f"{name}.squid.new").replace(live)
+            (self.out / f"{fname}.new").replace(live)
 
         if not reload:
             return 0
         if not self._squid("-k", "parse"):
-            for name in staged:
-                live, old = self.out / f"{name}.squid", self.out / f"{name}.squid.old"
+            for fname in staged:
+                live, old = self.out / fname, self.out / f"{fname}.old"
                 if old.exists():
                     old.replace(live)
                 else:
                     live.unlink(missing_ok=True)
             log.error("Squid rejected the new lists; the old ones are back in place")
             return 1
-        for name in staged:
-            (self.out / f"{name}.squid.old").unlink(missing_ok=True)
+        for fname in staged:
+            (self.out / f"{fname}.old").unlink(missing_ok=True)
         ok = self.cfg.reload != "restart" and self._squid("-k", "reconfigure")
         if not ok:
             if self.cfg.reload != "restart":
@@ -229,4 +293,3 @@ class Builder:
             log.error("Squid didn't reload; it may still be using the old lists")
             return 1
         return 0
-

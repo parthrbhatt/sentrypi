@@ -97,6 +97,17 @@ connect_status() {
 connect_body() { curl -s --max-time 10 --interface "$DEVICE" -x "$PROXY" --proxytunnel "http://$1/"; }
 
 decide() { curl -s --max-time 5 "$ENGINE/v1/decide?domain=$1"; }
+
+# Squid's bare-IP log, once it holds NEEDLE (waiting up to 5 s, as Squid writes it in batches).
+bare_ip_log() {
+    local text=""
+    for _ in $(seq 1 25); do
+        text=$(cat "$WORK/log/bare-ip/bare-ip.log" 2>/dev/null)
+        [[ "$text" == *"$1"* ]] && break
+        sleep 0.2
+    done
+    printf '%s' "$text"
+}
 json() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {}, {"d": d}))' "$1"; }
 jev_calls() { curl -s --max-time 5 "$FAKE_JEV/calls" | json "d.get('$1', 0)"; }
 
@@ -233,8 +244,8 @@ EOF
 #   cache_effective_user      only when run as root
 make_squid_conf() {
     local conf="$WORK/squid.conf"
-    mkdir -p "$WORK/log"
-    [[ $(id -u) -eq 0 ]] && chown "$SQUID_USER" "$WORK/log"
+    mkdir -p "$WORK/log/bare-ip"
+    [[ $(id -u) -eq 0 ]] && chown "$SQUID_USER" "$WORK/log" "$WORK/log/bare-ip"
     mkdir -p "$WORK/bin"
     printf '#!/bin/sh\ntee -a "%s" | "%s" "$@"\n' \
         "$WORK/log/helper-stdin.log" "$REPO/.venv/bin/sentrypi-squid-enforcer" >"$WORK/bin/sentrypi-squid-enforcer"
@@ -359,6 +370,58 @@ test_lists() {
     check "after the reload, the allow list lets it through" 200 "$code"
 }
 
+test_bare_ip() {
+    log "Visits by bare IP address"
+    local origin_line="$DEVICE GET $ORIGIN 80"
+    check "log-only mode is the default: a bare IP address is let through" 200 "$(http_status "http://$ORIGIN/")"
+    check "over CONNECT too" 200 "$(connect_status "$ORIGIN:443")"
+    check_contains "the engine allows it as before" "ip-literal" "$(squid_tag "$ORIGIN")"
+    local logged
+    logged=$(bare_ip_log "$DEVICE CONNECT $ORIGIN 443")
+    check_contains "the bare-IP log records the visit with device, address and port" "$origin_line TCP_MISS/200" "$logged"
+    check_contains "and the CONNECT" "$DEVICE CONNECT $ORIGIN 443 TCP_TUNNEL/200" "$logged"
+    check "it records only the bare address: no host names, private addresses or the block page" "$ORIGIN" \
+        "$(awk '{ print $4 }' <<<"$logged" | sort -u)"
+    check_contains "the report sums it up by address and port" "1 $ORIGIN 443 " \
+        "$("$REPO/deploy/bare-ip-report.sh" "$WORK/log/bare-ip/bare-ip.log")"
+
+    echo 'bare_ip = "block"' >>"$WORK/engine.toml"
+    build_lists >>"$WORK/lists-build.log" 2>&1 || fail "the list builder switches to blocking" "see $WORK/lists-build.log"
+    check_contains "bare_ip = \"block\" puts the deny rule in bare-ip.conf" "http_access deny ip_literal" \
+        "$(cat "$WORK/squid-lists/bare-ip.conf")"
+    local where=""
+    for _ in $(seq 1 25); do
+        where=$(http_location "http://$ORIGIN/page?x=1")
+        [[ -n "$where" ]] && break
+        sleep 0.2
+    done
+    check "after the reload, a bare IP address goes to the IP block page" "http://$PI:8080/blocked/ip?d=$ORIGIN" "$where"
+    check_contains "which explains the block" "IP allow list" "$(block_page "http://$ORIGIN/")"
+    check "a bare IP address is refused over CONNECT (307)" 307 "$(connect_status "$ORIGIN:443")"
+    check "a host name at that same address still works" 200 "$(http_status http://allowed.e2e.test/)"
+    check_contains "the bare-IP log records the block" "$DEVICE CONNECT $ORIGIN 443 TCP_DENIED/307" \
+        "$(bare_ip_log "$DEVICE CONNECT $ORIGIN 443 TCP_DENIED")"
+
+    printf '# the fake websites\n198.18.0.0/24\nnot-an-address\n' >"$WORK/lists/allow-ip.txt"
+    build_lists >>"$WORK/lists-build.log" 2>&1 || fail "the list builder adds the IP allow list" "see $WORK/lists-build.log"
+    check "the builder writes the IP allow list, skipping a bad line" "198.18.0.0/24" "$(cat "$WORK/squid-lists/allow-ip.squid")"
+    local code=""
+    for _ in $(seq 1 25); do
+        code=$(http_status "http://$ORIGIN/")
+        [[ $code == 200 ]] && break
+        sleep 0.2
+    done
+    check "an address on the IP allow list is let through while blocking" 200 "$code"
+    check "over CONNECT too" 200 "$(connect_status "$ORIGIN:443")"
+    check "without asking the helper" "-" "$(squid_tag "$ORIGIN")"
+    local before
+    before=$(grep -c "$ORIGIN" "$WORK/log/bare-ip/bare-ip.log")
+    # 203.0.113.5 is a documentation address: blocked at once, and its line marks where this check's lines would be.
+    check "an address not on it is still blocked" "http://$PI:8080/blocked/ip?d=203.0.113.5" "$(http_location http://203.0.113.5/)"
+    bare_ip_log "203.0.113.5" >/dev/null
+    check "allowed addresses get no line in the bare-IP log" "$before" "$(grep -c "$ORIGIN" "$WORK/log/bare-ip/bare-ip.log")"
+}
+
 test_jev() {
     log "Helper and decision engine, with the fake Jev"
     check "Jev's block sends plain HTTP to the AI block page" \
@@ -442,6 +505,7 @@ test_fail_open() {
 setup
 test_squid_rules
 test_lists
+test_bare_ip
 test_jev
 test_plain_http_urls
 test_cache

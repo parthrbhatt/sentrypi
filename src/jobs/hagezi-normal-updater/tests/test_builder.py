@@ -1,5 +1,6 @@
 import json
 import subprocess
+from dataclasses import replace
 import sys
 from pathlib import Path
 
@@ -43,6 +44,26 @@ def test_remove_overlaps_does_not_confuse_suffixes():
 def test_squid_lines_dot_and_empty_placeholder():
     assert lists.squid_lines(["b.com", "a.com"]) == [".a.com", ".b.com"]
     assert lists.squid_lines([]) == [".invalid"]
+
+
+def test_parse_ips_accepts_addresses_and_ranges_and_merges():
+    parsed = lists.parse_ips([
+        "# mine",
+        "203.0.113.7",
+        "198.51.100.0/24   # a whole range",
+        "198.51.100.9",
+        "198.51.100.77/24",
+        "2001:db8::1",
+        "[2001:db8::2]",
+        "example.com",
+        "300.1.2.3",
+    ])
+    assert lists.ip_lines(parsed.networks) == ["198.51.100.0/24", "203.0.113.7", "2001:db8::1", "2001:db8::2"]
+    assert [line for _, line in parsed.invalid] == ["example.com", "300.1.2.3"]
+
+
+def test_ip_lines_empty_placeholder():
+    assert lists.ip_lines([]) == ["192.0.2.255"]
 
 
 def make_feed(n: int, extra: list[str] = ()) -> str:
@@ -104,6 +125,30 @@ def test_build_writes_all_three_and_reloads(setup):
     assert squid.calls == [["squid", "-k", "parse"], ["squid", "-k", "reconfigure"]]
     assert (state / "feed.txt").exists()
     assert not list(out.glob("*.old")) and not list(out.glob("*.new"))
+
+
+def test_build_writes_ip_allow_list_and_bare_ip_mode(setup):
+    cfg, src, out, _, tmp = setup
+    (src / "allow-ip.txt").write_text("203.0.113.7\nnot an address\n")
+    assert lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=FakeSquid()).build() == 0
+    assert read(out / "allow-ip.squid") == ["203.0.113.7"]
+    conf = read(out / "bare-ip.conf")
+    assert conf and all(line.startswith("#") for line in conf), "log-only mode adds no rule"
+    block = lists.Builder(replace(cfg, bare_ip="block"), fetch=fetcher(make_feed(30)), run=FakeSquid())
+    assert block.build() == 0
+    assert "http_access deny ip_literal" in read(out / "bare-ip.conf")
+    entries = [json.loads(line) for line in read(tmp / "changes.jsonl")]
+    assert ("allow-ip", ["203.0.113.7"], []) in [(e["list"], e["added"], e["removed"]) for e in entries]
+
+
+def test_rejected_bare_ip_mode_goes_back(setup):
+    cfg, _, out, _, _ = setup
+    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=FakeSquid()).build()
+    rc = lists.Builder(replace(cfg, bare_ip="block"), fetch=fetcher(make_feed(30)),
+                       run=FakeSquid(parse_ok=False)).build()
+    assert rc == 1
+    assert "http_access deny ip_literal" not in read(out / "bare-ip.conf")
+    assert read(out / "allow-ip.squid") == ["192.0.2.255"]
 
 
 def test_missing_own_lists_become_placeholder(setup):
