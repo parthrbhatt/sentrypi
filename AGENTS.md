@@ -12,7 +12,7 @@ SentryPi is a secure web gateway for a home network that runs on a Raspberry Pi.
 
 It decides on the domain name only. It never decrypts HTTPS, and it **fails open**: if the decision service or Jev is slow or down, traffic goes through.
 
-The design doc for phase one is the spec: "Home secure web gateway: phase one design". When this file and the doc disagree, ask before picking one.
+**[docs/design.md](docs/design.md) is the source of truth.** Read it before building any piece, so you know how your piece fits the whole. This file summarises the decisions and sets the working rules; when the two disagree, ask before picking one.
 
 ## Settled decisions (do not change without asking Parth)
 
@@ -33,6 +33,7 @@ These were decided on purpose. Don't swap, "improve" or work around them in a pu
 
 ```
 AGENTS.md            this file
+docs/design.md       the phase one design: the source of truth
 README.md            what it is, Pi install steps, on-device test plan
 pyproject.toml       Python 3.14 project, managed with uv
 uv.lock              pinned versions; commit it with any dependency change
@@ -50,7 +51,7 @@ deploy/              squid.conf, systemd units, config and secrets examples
 tests/               pytest; runs on any laptop or CI, no Pi, no network, no API key
 ```
 
-Names: **SentryPi** in prose, **sentrypi** for the package, the command, the system user and paths (`/opt/sentrypi`, `/etc/sentrypi`, `/var/lib/sentrypi`, `/var/log/sentrypi`). The design doc's `gateway`/`gatewayd` names map to these.
+Names: **SentryPi** in prose, **sentrypi** for the package, the command, the system user and paths (`/opt/sentrypi`, `/etc/sentrypi`, `/var/lib/sentrypi`, `/var/log/sentrypi`). The original design doc's `gateway`/`gatewayd` names map to these; `docs/design.md` already uses the new ones.
 
 ## Running things
 
@@ -76,6 +77,7 @@ Tests must not need a Raspberry Pi, Squid, internet access or a real API key. Je
 - **Never commit an API key, token or password**, not even in tests or examples. Examples use placeholders like `sk-or-REPLACE_ME`. Keys live only in `/etc/sentrypi/secrets.env` (mode 600) on the Pi. `.gitignore` covers `*.env` except `*.env.example`.
 - **Don't send more to Jev than the doc allows:** host name, registrable domain, TLD, CNAME chain and the household policy. Never URLs, paths or device addresses.
 - **Never weaken the Squid access rules** (LAN only, CONNECT to 443 only, no private destinations) to make something work.
+- **Keep the design doc current.** A pull request that changes how SentryPi works (behaviour, config keys, API shapes, paths, thresholds, deployment) updates `docs/design.md` in the same pull request. Code and design never drift apart.
 - **Keep changes small and tested.** One concern per pull request, with tests for the behaviour it changes. Work on a branch and open a PR; don't push to `main`.
 - **Don't change settled decisions** (above) or the public API shapes (`/v1/decide` JSON, the helper's line protocol) without asking first.
 - **Don't add scope.** Phase two ideas (DNS front end, WireGuard, per-device policy, dashboard, local model) stay out until they're asked for.
