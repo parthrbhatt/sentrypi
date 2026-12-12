@@ -1,0 +1,95 @@
+# /etc/sentrypi/config.toml
+# Copy this file, then change the two addresses marked below. Every setting has a default,
+# so any line you delete falls back to the value shown here. No secrets go in this file:
+# API keys live in /etc/sentrypi/secrets.env (see secrets.env.example).
+
+[listen]
+# The API the Squid helper calls. Keep it on 127.0.0.1.
+api = "127.0.0.1:8080"
+# The block page, on the Pi's LAN address. Change 192.168.4.2 to your Pi's reserved address,
+# the same one used in squid.conf. Only the block pages are served here. Empty turns it off.
+block_page = "192.168.4.2:8080"
+
+[jev]
+# openrouter, vercel or typesafe
+provider = "openrouter"
+# seconds per call; a late answer is still cached
+timeout = 3.0
+# seconds a new site waits for Jev before it is allowed without an answer
+budget = 0.8
+
+[jev.openrouter]
+base_url = "https://openrouter.ai/api"
+model = "typesafe/jev-1.14"
+key_env = "OPENROUTER_API_KEY"
+
+[jev.vercel]
+base_url = "https://ai-gateway.vercel.sh/typesafe"
+model = "typesafe-ai/jev"
+key_env = "AI_GATEWAY_API_KEY"
+
+[jev.typesafe]
+# empty: the SDK's own default
+base_url = ""
+# fill in from TypeSafe's model list before first use
+model = ""
+key_env = "TYPESAFE_API_KEY"
+
+[breaker]
+# After this many Jev failures in a row, stop asking for `cooldown` seconds.
+failures = 5
+cooldown = 60.0
+
+[cache]
+max_entries = 50000
+path = "/var/lib/sentrypi/cache.sqlite"
+# seconds between saves to disk; it is also saved on shutdown
+save_interval = 600
+# how long each kind of answer is kept, in seconds
+ttl_allow = 86400
+ttl_block = 604800
+ttl_uncertain = 3600
+ttl_failopen = 30
+
+[policy]
+# Raise this when you change the rules below; it goes into every decision log line.
+version = 1
+household_policy = "Family home with children. Block malware, phishing, ads and tracking, adult and gambling sites. Never block operating system updates, app stores, CDNs, login providers or APIs that apps depend on."
+# Any of: general, infrastructure, ads_tracking, malware_phishing, adult, gambling
+blocked_categories = ["malware_phishing", "ads_tracking", "adult", "gambling"]
+# Allow when P(infrastructure) >= infra_allow, unless P(risk 3) >= infra_risk_veto.
+infra_allow = 0.5
+infra_risk_veto = 0.9
+# Block when P(risk 3) >= risk_block.
+risk_block = 0.7
+# Block when the blocked categories together reach category_block.
+category_block = 0.8
+# Block when Jev's block answer >= noul_block; allow for an hour when it is >= noul_uncertain.
+noul_block = 0.85
+noul_uncertain = 0.5
+
+[facts]
+# Look up the CNAME chain and send it to Jev with the host name.
+cname_lookup = true
+dns_timeout = 0.3
+
+[log]
+decisions = "/var/log/sentrypi/decisions.jsonl"
+
+[lists]
+# Your own files: one domain per line, # starts a comment. A domain covers its subdomains.
+source_dir = "/etc/sentrypi/lists"
+# Where Squid reads the built files. Never edit these by hand.
+output_dir = "/etc/squid/sentrypi"
+# Keeps the last good copy of the feed.
+state_dir = "/var/lib/sentrypi"
+# HaGeZi Normal. Swap "multi" for "light" in the address if a 1 GB Pi is short of memory.
+feed_url = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/multi-onlydomains.txt"
+# A download outside these limits is rejected and the last good copy is kept.
+feed_min_lines = 50000
+feed_max_lines = 500000
+feed_max_invalid_fraction = 0.001
+squid_bin = "squid"
+# "reconfigure" (falls back to a restart if it fails) or "restart"
+reload = "reconfigure"
+change_log = "/var/log/sentrypi/list-changes.jsonl"

@@ -531,6 +531,8 @@ for cmd in sentrypi-decision-engine sentrypi-squid-enforcer sentrypi-hagezi-norm
 done
 ```
 
+The full install, from a fresh Pi to a working proxy, is in the README; the files it copies are in `deploy/`.
+
 Squid starts the helper itself as its own user (`proxy` on Debian), so `/opt/sentrypi` must be readable by everyone. The helper needs no secrets: only the decision engine talks to Jev.
 
 ```ini

@@ -1,0 +1,49 @@
+"""Checks that the files in deploy/ agree with the code and with each other."""
+
+import re
+from pathlib import Path
+
+from sentrypi_common import config
+
+DEPLOY = Path(__file__).parent.parent / "deploy"
+
+
+def test_example_config_loads_and_matches_defaults():
+    cfg = config.load(DEPLOY / "config.example.toml")
+    defaults = config.Config()
+    # Only the block page address differs from the built-in defaults.
+    assert cfg.listen.block_page == "192.168.4.2:8080"
+    assert config.dataclasses.replace(cfg, listen=defaults.listen) == defaults
+
+
+def test_secrets_example_holds_only_placeholders():
+    for line in (DEPLOY / "secrets.env.example").read_text().splitlines():
+        if line and not line.startswith("#"):
+            assert line.split("=", 1)[1].endswith("REPLACE_ME")
+
+
+def test_squid_conf_uses_the_built_lists_and_the_helper():
+    conf = (DEPLOY / "squid" / "squid.conf").read_text()
+    for name in ("allow", "block", "feed"):
+        assert f'"/etc/squid/sentrypi/{name}.squid"' in conf
+    assert "/opt/sentrypi/.venv/bin/sentrypi-squid-enforcer --service http://127.0.0.1:8080" in conf
+
+
+def test_no_end_of_line_comments_in_squid_or_systemd_files():
+    files = [DEPLOY / "squid" / "squid.conf", *(DEPLOY / "systemd").iterdir()]
+    for path in files:
+        for line in path.read_text().splitlines():
+            assert not re.search(r"\S\s+#", line), f"{path.name}: {line}"
+
+
+def test_deploy_files_name_commands_that_exist():
+    import tomllib
+
+    root = DEPLOY.parent
+    members = tomllib.loads((root / "pyproject.toml").read_text())["tool"]["uv"]["workspace"]["members"]
+    scripts = set()
+    for member in members:
+        scripts |= set(tomllib.loads((root / member / "pyproject.toml").read_text())["project"].get("scripts", {}))
+    files = [DEPLOY / "squid" / "squid.conf", *(DEPLOY / "systemd").iterdir(), root / "README.md"]
+    used = {cmd for path in files for cmd in re.findall(r"/opt/sentrypi/\.venv/bin/([\w-]+)", path.read_text())}
+    assert used and used <= scripts, used - scripts

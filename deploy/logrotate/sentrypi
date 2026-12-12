@@ -1,0 +1,12 @@
+# /etc/logrotate.d/sentrypi
+# Keep 30 days. The service and the list builder open the file for each line they write,
+# so a rotated file needs no signal and the next write starts a new one.
+/var/log/sentrypi/*.jsonl {
+    daily
+    rotate 30
+    missingok
+    notifempty
+    compress
+    delaycompress
+    nocreate
+}
