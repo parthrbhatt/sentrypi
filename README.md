@@ -68,7 +68,16 @@ dpkg --print-architecture
 
 It must print `arm64`. (`uname -m` isn't enough: a 32-bit system on a Pi 4 can still report `aarch64`.)
 
-Give the Pi a reserved address in the Eero app. These steps use **192.168.4.2** for the Pi and **192.168.4.0/22** for the LAN, the Eero defaults; use your own wherever they appear.
+Name the Pi `sentrypi`, so devices can find it as **sentrypi.local**. Set the hostname in Raspberry Pi Imager's settings before flashing, or on the Pi:
+
+```sh
+sudo raspi-config nonint do_hostname sentrypi
+sudo reboot
+```
+
+Then check from a laptop with `ping sentrypi.local`.
+
+**Reserve a fixed address for the Pi** in your router (the Eero app calls this a reservation). Squid and the decision engine need that address in their config, because they check and listen on addresses, not names. It's also how to reach the Pi from devices that can't look up `.local` names, which includes many Android devices. These steps use **192.168.4.2** for that address and **192.168.4.0/22** for the LAN, the Eero defaults; use your own wherever they appear.
 
 ### 2. Install Squid, git and uv
 
@@ -126,7 +135,7 @@ sudo install -m 600 -o root -g root /opt/sentrypi/deploy/secrets.env.example /et
 sudo install -m 644 /opt/sentrypi/deploy/lists/allow.txt /opt/sentrypi/deploy/lists/block.txt /etc/sentrypi/lists/
 ```
 
-- In `/etc/sentrypi/config.toml`, change `block_page = "192.168.4.2:8080"` to the Pi's address.
+- In `/etc/sentrypi/config.toml`, change `block_page = "192.168.4.2:8080"` to the address you reserved for the Pi.
 - In `/etc/sentrypi/secrets.env`, replace `sk-or-REPLACE_ME` with your OpenRouter key (`sudo nano /etc/sentrypi/secrets.env`). The file stays root-only; only systemd reads it.
 - Add your own domains to `/etc/sentrypi/lists/allow.txt` and `block.txt` whenever you like, then run `sudo sentrypi-hagezi-normal-updater`.
 
@@ -159,7 +168,7 @@ sudo install -m 644 /opt/sentrypi/deploy/squid/squid.conf /etc/squid/squid.conf
 sudo nano /etc/squid/squid.conf
 ```
 
-In the editor, change `192.168.4.0/22` to your LAN range and every `192.168.4.2` to the Pi's address (the `sentrypi_ui` line and the three `deny_info` lines). Then check and restart:
+In the editor, change `192.168.4.0/22` to your LAN range and every `192.168.4.2` to the address you reserved for the Pi (the `sentrypi_ui` line and the three `deny_info` lines). Then check and restart:
 
 ```sh
 sudo squid -k parse
@@ -178,7 +187,9 @@ The timer rebuilds the lists at about 4 a.m. and reloads Squid. Logs are kept fo
 
 ### 9. Point a device at it
 
-Test with a separate Chrome profile first (the test plan below). When you're happy, set a device's proxy to `192.168.4.2` port `3128`, or host `deploy/proxy.pac` somewhere the device can reach and give its address as the automatic proxy configuration URL. The PAC file goes direct when the Pi can't be reached, so a Pi that is off doesn't cut the device off.
+Test with a separate Chrome profile first (the test plan below). When you're happy, set a device's proxy to `sentrypi.local` port `3128`, or host `deploy/proxy.pac` somewhere the device can reach and give its address as the automatic proxy configuration URL. The PAC file goes direct when the Pi can't be reached, so a Pi that is off doesn't cut the device off.
+
+On a device that can't find `sentrypi.local` (many Android devices), use the Pi's reserved address instead, such as `192.168.4.2`, in the proxy setting or in a copy of the PAC file. Check with that device first: with the PAC file, a device that can't look up the name goes direct without any warning, so nothing is filtered.
 
 ## Switching the Jev provider
 
@@ -204,7 +215,7 @@ sudo squid -k reconfigure
 
 ## On-device test plan
 
-This proves three things in order: Squid's rules work, the AI decision reaches Squid, and the gateway fails open. Replace 192.168.4.2 with the Pi's address. The reasons behind each check are in [docs/design.md](docs/design.md#testing-with-curl-and-chrome).
+This proves three things in order: Squid's rules work, the AI decision reaches Squid, and the gateway fails open. Run the curl commands from a laptop that can find `sentrypi.local`, or use the Pi's reserved address in their place. The reasons behind each check are in [docs/design.md](docs/design.md#testing-with-curl-and-chrome).
 
 ### 1. Config and helper on their own
 
@@ -220,18 +231,18 @@ Expect `0 ERR log=...` and `1 OK log=...`, in either order. (`known-bad.example`
 
 | Command | Expected result |
 |---|---|
-| `curl -x http://192.168.4.2:3128 -sI https://example.com` | 200, through a CONNECT tunnel |
-| `curl -x http://192.168.4.2:3128 -sI http://example.com` | 200 |
-| `curl -x http://192.168.4.2:3128 -sI https://example.com:8443` | 403: CONNECT only to 443 |
-| `curl -x http://192.168.4.2:3128 -sI http://192.168.4.1/` | 403: private address |
-| `curl -x http://192.168.4.2:3128 -sI https://<a domain on your block list>` | curl reports the CONNECT tunnel failed: Squid answers 307, because `deny_info` turns the denial into a redirect |
-| `curl -x http://192.168.4.2:3128 -sI http://<a domain on your block list>` | 302 to `http://192.168.4.2:8080/blocked/list?d=...` |
+| `curl -x http://sentrypi.local:3128 -sI https://example.com` | 200, through a CONNECT tunnel |
+| `curl -x http://sentrypi.local:3128 -sI http://example.com` | 200 |
+| `curl -x http://sentrypi.local:3128 -sI https://example.com:8443` | 403: CONNECT only to 443 |
+| `curl -x http://sentrypi.local:3128 -sI http://192.168.4.1/` | 403: private address |
+| `curl -x http://sentrypi.local:3128 -sI https://<a domain on your block list>` | curl reports the CONNECT tunnel failed: Squid answers 307, because `deny_info` turns the denial into a redirect |
+| `curl -x http://sentrypi.local:3128 -sI http://<a domain on your block list>` | 302 to `http://192.168.4.2:8080/blocked/list?d=...` (the Pi's reserved address, from squid.conf) |
 
 After each, `sudo tail /var/log/squid/access.log` should show the domain and the tag. For the CONNECT lines, check that the logged domain is the bare host, with no `:443`, which confirms `%>rd` on this Squid version.
 
 ### 3. Blocklists
 
-- `curl -x http://192.168.4.2:3128 -sI https://doubleclick.net` and `https://ad.doubleclick.net` both fail once the feed is loaded (Squid answers the CONNECT with 307). That confirms a leading dot matches subdomains for CONNECT. The log tag is empty, because no helper was asked.
+- `curl -x http://sentrypi.local:3128 -sI https://doubleclick.net` and `https://ad.doubleclick.net` both fail once the feed is loaded (Squid answers the CONNECT with 307). That confirms a leading dot matches subdomains for CONNECT. The log tag is empty, because no helper was asked.
 - Add `doubleclick.net` to `/etc/sentrypi/lists/allow.txt`, run `sudo sentrypi-hagezi-normal-updater`, and the same curl succeeds. Take it out again afterwards.
 - Put both `example.com` and `ads.example.com` in `block.txt` and run `sudo sentrypi-hagezi-normal-updater`: Squid must still be running (`systemctl status squid`), which proves the builder removes overlaps. Take them out again.
 - Feed the builder a bad download: set `feed_url` in `config.toml` to a small file such as `https://raw.githubusercontent.com/hagezi/dns-blocklists/main/README.md` and run `sudo sentrypi-hagezi-normal-updater`. It must log that the feed was rejected, keep the previous `feed.squid` and leave Squid running. Put `feed_url` back.
@@ -244,7 +255,7 @@ After each, `sudo tail /var/log/squid/access.log` should show the domain and the
 - **Queue overflow:** on a test config, change the `external_acl_type` settings to `children-max=1 children-startup=1 children-idle=1 concurrency=1 queue-size=1`, add `--test-delay 2` to the end of the helper command (it sleeps 2 seconds before each answer), run `sudo squid -k reconfigure`, and fire 20 requests for new domains at once:
 
   ```sh
-  for i in $(seq 1 20); do curl -x http://192.168.4.2:3128 -s -o /dev/null -w "%{http_code}\n" "http://test$i-$RANDOM.example.com/" & done; wait
+  for i in $(seq 1 20); do curl -x http://sentrypi.local:3128 -s -o /dev/null -w "%{http_code}\n" "http://test$i-$RANDOM.example.com/" & done; wait
   ```
 
   None should be 403. These made-up names don't exist, so 503 from Squid is the expected answer. If any get 403, Squid treats an overflowing queue as a deny on this version, and the AI rule needs restructuring before going live. Put the config back and reconfigure.
@@ -254,7 +265,7 @@ After each, `sudo tail /var/log/squid/access.log` should show the domain and the
 Use a separate profile so normal browsing is untouched:
 
 ```sh
-google-chrome --user-data-dir=/tmp/sentrypi-test --proxy-server="http://192.168.4.2:3128"
+google-chrome --user-data-dir=/tmp/sentrypi-test --proxy-server="http://sentrypi.local:3128"
 ```
 
 On a Mac, the same flags work with `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`. Browse normally for a day and watch `/var/log/sentrypi/decisions.jsonl`. A blocked HTTPS site shows ERR_TUNNEL_CONNECTION_FAILED; a blocked HTTP site shows SentryPi's block page.
