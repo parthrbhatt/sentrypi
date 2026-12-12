@@ -298,9 +298,12 @@ test_squid_rules() {
     check_contains "the tunnel reaches the site" "sentrypi-e2e-origin allowed.e2e.test:443" "$(connect_body allowed.e2e.test:443)"
     check_contains "a LAN device reaches the block page on the Pi directly" "This site is blocked on this network" \
         "$(curl -s --max-time 10 --interface "$DEVICE" "http://$PI:8080/blocked/list?d=example.com")"
-    known "a device set to use the proxy for everything reaches the block page through it" \
-        "This site is blocked on this network" "$(http_body "http://$PI:8080/blocked/list?d=example.com")" \
-        "Squid refuses it: 'deny !Safe_ports' comes before the block page rule, and 8080 isn't a safe port"
+    check_contains "a device set to use the proxy for everything reaches the block page through it" \
+        "This site is blocked on this network" "$(http_body "http://$PI:8080/blocked/list?d=example.com")"
+    check "the block page exception covers no other port on the Pi" 403 "$(http_status "http://$PI:8081/")"
+    check "nor a CONNECT to the block page's port" 403 "$(connect_status "$PI:8080")"
+    check "nor a device outside the LAN range" 403 \
+        "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --interface 127.0.0.1 -x "$PROXY" "http://$PI:8080/blocked/list?d=example.com")"
 }
 
 test_lists() {
@@ -317,6 +320,7 @@ test_lists() {
     check "your blocklist redirects plain HTTP to the list block page" \
         "http://$PI:8080/blocked/list?d=myblock.e2e.test" "$(http_location http://myblock.e2e.test/)"
     check_contains "the list block page explains the block" "on one of the blocklists" "$(block_page http://myblock.e2e.test/)"
+    check_contains "and is reached through the proxy too" "on one of the blocklists" "$(http_body -L http://myblock.e2e.test/)"
     check "your blocklist covers subdomains over CONNECT (Squid answers 307)" 307 "$(connect_status ads.myblock.e2e.test:443)"
     check "the feed blocks over CONNECT" 307 "$(connect_status feed.e2e.test:443)"
     check "the feed covers subdomains over plain HTTP" \
@@ -351,6 +355,7 @@ test_jev() {
     check "Jev's block sends plain HTTP to the AI block page" \
         "http://$PI:8080/blocked/ai?d=ads.e2e.test" "$(http_location http://ads.e2e.test/)"
     check_contains "the AI block page gives Jev's reason" "Advertising or tracking" "$(block_page http://ads.e2e.test/)"
+    check_contains "through the proxy too" "Advertising or tracking" "$(http_body -L http://ads.e2e.test/)"
     check_contains "Squid logs the helper's tag" "jev:block:" "$(squid_tag ads.e2e.test)"
     check "a likely malware site is refused over CONNECT" 307 "$(connect_status malware.e2e.test:443)"
     check "infrastructure is allowed" 200 "$(connect_status cdn.e2e.test:443)"

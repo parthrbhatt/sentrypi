@@ -66,6 +66,8 @@ http_port 3128
 # ---- Who may use the proxy (check your Eero's LAN range in the Eero app)
 acl localnet src 192.168.4.0/22
 acl localnet src fd00::/8
+# Link-local IPv6 never crosses the router. Macs and iPhones often reach sentrypi.local this way.
+acl localnet src fe80::/10
 
 # ---- Ports and methods
 acl SSL_ports port 443
@@ -78,7 +80,7 @@ acl private_dst dst 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.0/8
 acl private_dst dst 169.254.0.0/16 100.64.0.0/10 ::1 fc00::/7 fe80::/10
 
 # ---- SentryPi's own block page, served by the decision engine on the Pi
-# 192.168.4.2 is the Pi's LAN address: change it to yours
+# 192.168.4.2 is the address reserved for the Pi in the router: change it to yours
 acl sentrypi_ui dst 192.168.4.2
 acl sentrypi_ui_port port 8080
 
@@ -97,11 +99,13 @@ external_acl_type ai_gate ttl=600 negative_ttl=30 grace=50 \
 acl ai_blocked external ai_gate
 
 # ---- Access rules, first match wins
-http_access deny !Safe_ports
 http_access deny CONNECT !SSL_ports
+# SentryPi's block page on the Pi's port 8080, for devices that send everything through the proxy:
+# plain HTTP from the LAN to that one address and port, before the port rule would refuse it
+http_access allow localnet sentrypi_ui sentrypi_ui_port
+http_access deny !Safe_ports
 http_access allow localhost manager
 http_access deny manager
-http_access allow localnet sentrypi_ui sentrypi_ui_port
 http_access deny private_dst
 http_access deny !localnet
 # your exceptions beat every list and Jev
@@ -140,8 +144,9 @@ coredump_dir /var/spool/squid
 
 **Why each part is there**
 
-- **LAN only:** `deny !localnet` comes before the AI rule, so strangers can't use the proxy and can't run up Jev calls. 192.168.4.0/22 is the Eero default and the Pi address 192.168.4.2 is a placeholder; give the Pi a reserved address in the Eero app.
+- **LAN only:** `deny !localnet` comes before the AI rule, so strangers can't use the proxy and can't run up Jev calls. 192.168.4.0/22 is the Eero default, and 192.168.4.2 is an example of the fixed address you reserve for the Pi in the Eero app. Squid matches and redirects by address, so that address is written in squid.conf (the `sentrypi_ui` line and the three `deny_info` lines) and in the engine's `block_page` setting; Squid itself listens on port 3128 on every address the Pi has. Devices find the Pi by name, as `sentrypi.local`, which the Pi announces on the network once its hostname is `sentrypi`. Many Android devices can't look up `.local` names; they use the reserved address instead. Macs and iPhones often reach `sentrypi.local` over link-local IPv6 (fe80::), so `localnet` includes fe80::/10; those addresses only work on the same network and are never routed from outside.
 - **Safe ports and CONNECT to 443 only:** stops the proxy being used to tunnel SSH, SMTP or anything else.
+- **Block page before the port rule:** a device that sends everything through the proxy, such as the Chrome profile in the test plan, fetches the block page through Squid too. Port 8080 isn't a safe port, so the block page rule comes before `deny !Safe_ports`, and after `deny CONNECT !SSL_ports`. It lets through only plain HTTP from the LAN to the Pi's address on port 8080, where the engine serves nothing but `/blocked/*`; every other port, a CONNECT to 8080 and clients outside the LAN are still refused. Devices using `deploy/proxy.pac` go to the Pi directly and never reach this rule.
 - **No CONNECT or HTTP to private addresses:** stops a web page, or a compromised device, using the Pi to reach the Eero's admin page or other home devices. The one exception is SentryPi's own block page on port 8080.
 - **%>rd:** the request's domain. For CONNECT it is the host in `CONNECT host:443`; for plain HTTP it is the host in the URL. It replaces the older `%DST` code, which still works in some versions but is deprecated. A client that connects by IP address sends an IP, which the decision engine handles as its own case.
 - **ttl and negative_ttl:** Squid's own cache is the second layer. Blocks (OK) are kept 10 minutes. Allows (ERR) are kept only 30 seconds, because a fail-open answer is also an ERR and shouldn't stick. The real cache, with longer TTLs, lives in the decision engine.
@@ -606,7 +611,7 @@ The decision log is the training set and the blog's data: it shows how often Jev
 
 ## Testing with curl and Chrome
 
-The test plan proves three things in order: Squid's rules work, the AI decision reaches Squid, and the gateway fails open. Replace 192.168.4.2 with the Pi's address.
+The test plan proves three things in order: Squid's rules work, the AI decision reaches Squid, and the gateway fails open. The curl commands find the Pi as `sentrypi.local`; use its reserved address on a laptop that can't look up `.local` names.
 
 **1. Config and helper on their own**
 
@@ -621,18 +626,18 @@ printf '0 example.com\n1 known-bad.example\n' | \
 
 | Command | Expected result |
 |---|---|
-| `curl -x http://192.168.4.2:3128 -sI https://example.com` | 200, through a CONNECT tunnel |
-| `curl -x http://192.168.4.2:3128 -sI http://example.com` | 200 |
-| `curl -x http://192.168.4.2:3128 -sI https://example.com:8443` | 403: CONNECT only to 443 |
-| `curl -x http://192.168.4.2:3128 -sI http://192.168.4.1/` | 403: private address |
-| `curl -x http://192.168.4.2:3128 -sI https://<a domain on your block list>` | curl reports the CONNECT tunnel failed: Squid answers 307, because `deny_info` turns the denial into a redirect |
-| `curl -x http://192.168.4.2:3128 -sI http://<a domain on your block list>` | 302 to `http://192.168.4.2:8080/blocked/list?d=...` |
+| `curl -x http://sentrypi.local:3128 -sI https://example.com` | 200, through a CONNECT tunnel |
+| `curl -x http://sentrypi.local:3128 -sI http://example.com` | 200 |
+| `curl -x http://sentrypi.local:3128 -sI https://example.com:8443` | 403: CONNECT only to 443 |
+| `curl -x http://sentrypi.local:3128 -sI http://192.168.4.1/` | 403: private address |
+| `curl -x http://sentrypi.local:3128 -sI https://<a domain on your block list>` | curl reports the CONNECT tunnel failed: Squid answers 307, because `deny_info` turns the denial into a redirect |
+| `curl -x http://sentrypi.local:3128 -sI http://<a domain on your block list>` | 302 to `http://192.168.4.2:8080/blocked/list?d=...` (the Pi's reserved address, from squid.conf) |
 
 After each, `tail /var/log/squid/access.log` should show the domain and the tag. For the CONNECT lines, check that the logged domain is the bare host, which confirms `%>rd` on this Squid version.
 
 **Blocklist checks**
 
-- `curl -x http://192.168.4.2:3128 -sI https://doubleclick.net` and `https://ad.doubleclick.net` both fail once the feed is loaded (Squid answers the CONNECT with 307), which confirms the leading-dot subdomain match for CONNECT. The log tag is empty, because no helper was asked.
+- `curl -x http://sentrypi.local:3128 -sI https://doubleclick.net` and `https://ad.doubleclick.net` both fail once the feed is loaded (Squid answers the CONNECT with 307), which confirms the leading-dot subdomain match for CONNECT. The log tag is empty, because no helper was asked.
 - Add a feed domain to `allow.txt`, run `sudo sentrypi-hagezi-normal-updater`, and the same curl succeeds.
 - Put both `example.com` and `ads.example.com` in `block.txt` and run the builder: Squid must still start, which proves the builder removes overlaps.
 - Feed the builder a tiny or corrupt download: it must keep the previous list and leave Squid running.
@@ -649,7 +654,7 @@ After each, `tail /var/log/squid/access.log` should show the domain and the tag.
 Use a separate profile so normal browsing is untouched:
 
 ```bash
-google-chrome --user-data-dir=/tmp/sentrypi-test --proxy-server="http://192.168.4.2:3128"
+google-chrome --user-data-dir=/tmp/sentrypi-test --proxy-server="http://sentrypi.local:3128"
 ```
 
 On a Mac, the same flags work with `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`. Browse normally for a day and watch the decision log. A blocked HTTPS site shows ERR_TUNNEL_CONNECTION_FAILED; a blocked HTTP site shows SentryPi's block page.
@@ -672,7 +677,7 @@ It checks: refusing clients outside the LAN, CONNECT to ports other than 443 and
 Two things it found about the deployed config:
 
 - A blocked CONNECT gets 307, not 403, because `deny_info` turns the denial into a redirect. The request still fails as it should; the expected results above now say 307.
-- A device whose proxy setting sends everything through Squid, such as the Chrome profile in step 4, gets Squid's own error page instead of the block page, because `http_access deny !Safe_ports` comes before the block page rule and 8080 isn't a safe port. Devices using `deploy/proxy.pac` aren't affected, since it sends 192.168.* direct. The test reports this as a known issue rather than a failure, and squid.conf is unchanged until it's decided whether to move the block page rule up.
+- A device whose proxy setting sends everything through Squid got Squid's own error page instead of the block page, because `http_access deny !Safe_ports` came before the block page rule. The rule now comes first (see "Block page before the port rule" above), and the test checks the block page through the proxy, and that the Pi's other ports, a CONNECT to 8080 and clients outside the LAN are still refused.
 
 ## Risks and decisions
 
