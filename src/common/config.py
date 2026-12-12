@@ -5,6 +5,8 @@ error, so a typo can't silently leave a default in place.
 """
 
 import dataclasses
+import ipaddress
+import socket
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -189,6 +191,26 @@ def _build_jev(data: dict[str, Any]) -> JevConfig:
     return cfg
 
 
+def _check_api_is_loopback(addr: str) -> None:
+    host = addr.rpartition(":")[0].strip("[]")
+    if host == "localhost":
+        try:
+            hosts = {info[4][0] for info in socket.getaddrinfo(host, None)}
+        except OSError as e:
+            raise ConfigError(f"[listen] api: can't resolve localhost: {e}") from e
+    else:
+        hosts = {host}
+    for h in hosts or {""}:
+        try:
+            loopback = ipaddress.ip_address(h).is_loopback
+        except ValueError:
+            loopback = False
+        if not loopback:
+            raise ConfigError(
+                f"[listen] api must listen on a loopback address (127.0.0.0/8, ::1 or localhost), not {addr!r}"
+            )
+
+
 def parse(data: dict[str, Any]) -> Config:
     sections = {f.name: f.type for f in dataclasses.fields(Config)}
     kwargs: dict[str, Any] = {}
@@ -200,6 +222,7 @@ def parse(data: dict[str, Any]) -> Config:
         else:
             kwargs[name] = _build(sections[name], value, name)
     cfg = Config(**kwargs)
+    _check_api_is_loopback(cfg.listen.api)
     if cfg.lists.reload not in ("reconfigure", "restart"):
         raise ConfigError("[lists] reload must be \"reconfigure\" or \"restart\"")
     return cfg
