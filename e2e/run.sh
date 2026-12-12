@@ -39,6 +39,7 @@ DOMAINS=(
     myallow.e2e.test myblock.e2e.test ads.myblock.e2e.test both.e2e.test
     feed.e2e.test www.feed.e2e.test unfeed.e2e.test
     error1.e2e.test error2.e2e.test error3.e2e.test error4.e2e.test error5.e2e.test error6.e2e.test
+    ads2.e2e.test query.e2e.test
 )
 
 PIDS=()
@@ -223,7 +224,9 @@ EOF
 
 # The deployed squid.conf with its paths moved into $WORK. Every other line, including the
 # LAN range, the access rules, the helper settings and the block page addresses, is the
-# deployed one. Lines added at the end:
+# deployed one. The helper's path points at a small recorder in $WORK/bin that copies
+# everything Squid sends it to log/helper-stdin.log and passes it on unchanged to the real
+# helper, so tests can check exactly what the helper is asked. Lines added at the end:
 #   pid_filename, hosts_file  so Squid runs unprivileged and finds the fake websites
 #   dns_nameservers 127.0.0.1 so no lookup leaves the machine (the hosts file answers)
 #   netdb_filename none       nothing written under /var/spool/squid
@@ -232,7 +235,12 @@ make_squid_conf() {
     local conf="$WORK/squid.conf"
     mkdir -p "$WORK/log"
     [[ $(id -u) -eq 0 ]] && chown "$SQUID_USER" "$WORK/log"
+    mkdir -p "$WORK/bin"
+    printf '#!/bin/sh\ntee -a "%s" | "%s" "$@"\n' \
+        "$WORK/log/helper-stdin.log" "$REPO/.venv/bin/sentrypi-squid-enforcer" >"$WORK/bin/sentrypi-squid-enforcer"
+    chmod 755 "$WORK/bin/sentrypi-squid-enforcer"
     sed -e "s#/etc/squid/sentrypi/#$WORK/squid-lists/#g" \
+        -e "s#/opt/sentrypi/\.venv/bin/sentrypi-squid-enforcer#$WORK/bin/sentrypi-squid-enforcer#g" \
         -e "s#/opt/sentrypi/\.venv/bin/#$REPO/.venv/bin/#g" \
         -e "s#/var/log/squid/#$WORK/log/#g" \
         -e "s#^coredump_dir .*#coredump_dir $WORK#" \
@@ -262,7 +270,8 @@ setup() {
     make_squid_conf
 
     start origin "$REPO/.venv/bin/python" "$REPO/e2e/origin.py" --address "$ORIGIN" --port 80 --port 443
-    start fake-jev "$REPO/.venv/bin/python" "$REPO/e2e/fake_jev.py" --listen "$FAKE_JEV_ADDR"
+    start fake-jev "$REPO/.venv/bin/python" "$REPO/e2e/fake_jev.py" --listen "$FAKE_JEV_ADDR" \
+        --record "$WORK/fake-jev-requests.jsonl"
     SENTRYPI_E2E_FAKE_KEY=fake-key-not-secret \
         start engine "$REPO/.venv/bin/sentrypi-decision-engine" serve --config "$WORK/engine.toml"
     ENGINE_PID=${PIDS[-1]}
@@ -362,6 +371,28 @@ test_jev() {
     check_contains "Squid logs the allow" "jev:allow:" "$(squid_tag cdn.e2e.test)"
 }
 
+test_plain_http_urls() {
+    log "Plain HTTP URLs with a path and a query string: only the host name is checked or sent on"
+    local marker=E2E-QUERY-MARKER
+    check "your blocklist blocks a URL with a path" \
+        "http://$PI:8080/blocked/list?d=myblock.e2e.test" "$(http_location "http://myblock.e2e.test/secret/page?token=$marker")"
+    check "the feed blocks a subdomain's URL with a path" \
+        "http://$PI:8080/blocked/list?d=www.feed.e2e.test" "$(http_location "http://www.feed.e2e.test/a/b?token=$marker")"
+    check "Jev's block covers a URL with a path" \
+        "http://$PI:8080/blocked/ai?d=ads2.e2e.test" "$(http_location "http://ads2.e2e.test/some/page?token=$marker")"
+    check_contains "Squid logs it under the host name alone" "jev:block:" "$(squid_tag ads2.e2e.test)"
+    check "a URL with a query string and no path is allowed" 200 "$(http_status "http://query.e2e.test?token=$marker")"
+    check_contains "and logged under the host name alone" "jev:allow:" "$(squid_tag query.e2e.test)"
+    check "the helper was sent the host names alone" "ads2.e2e.test query.e2e.test" \
+        "$(awk '$2 ~ /^(ads2|query)\./ { print $2 }' "$WORK/log/helper-stdin.log" | sort -u | paste -sd ' ')"
+    check "no line sent to the helper has a path or a query string" "" \
+        "$(grep -E '[/?]' "$WORK/log/helper-stdin.log")"
+    check "Jev was asked about each host once, by name" "1 1" "$(jev_calls ads2.e2e.test) $(jev_calls query.e2e.test)"
+    check_contains "the website itself got the whole URL" "?token=$marker" "$(cat "$WORK/origin.log")"
+    check "the query string reached nothing else (helper, engine, Jev, Squid's logs, decision log)" "" \
+        "$(grep -rl --exclude=origin.log "$marker" "$WORK")"
+}
+
 test_cache() {
     log "Cache"
     check "a new site is allowed" 200 "$(http_status http://cached.e2e.test/)"
@@ -412,6 +443,7 @@ setup
 test_squid_rules
 test_lists
 test_jev
+test_plain_http_urls
 test_cache
 test_fail_open
 

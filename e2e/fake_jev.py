@@ -14,9 +14,10 @@ the first label of the host in the request's state, without trailing digits (err
     anything else: an ordinary site, allowed
 
 GET /calls returns how many times each host was asked about, so tests can check that
-lists never reach Jev and that the cache stops a second call.
+lists never reach Jev and that the cache stops a second call. With --record, every request
+body is also appended to a file as one JSON line, so tests can check exactly what Jev was sent.
 
-    python e2e/fake_jev.py --listen 127.0.0.1:18081
+    python e2e/fake_jev.py --listen 127.0.0.1:18081 --record requests.jsonl
 """
 
 import argparse
@@ -64,6 +65,7 @@ RULES: dict[str, tuple[float, int, dict]] = {
 
 calls: Counter[str] = Counter()
 lock = threading.Lock()
+record_path = ""
 
 
 def read_body(handler: BaseHTTPRequestHandler) -> dict:
@@ -97,9 +99,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/v1/systemone":
             self.send_json(404, {"error": "not found"})
             return
-        host = str(read_body(self).get("state", {}).get("host", ""))
+        body = read_body(self)
+        host = str(body.get("state", {}).get("host", ""))
         with lock:
             calls[host] += 1
+            if record_path:
+                with open(record_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(body) + "\n")
         label = re.sub(r"\d+$", "", host.split(".")[0])
         delay, status, data = RULES.get(label, (0, 200, GENERAL))
         if delay:
@@ -117,7 +123,10 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--listen", default="127.0.0.1:18081", help="host:port to listen on")
+    parser.add_argument("--record", default="", help="append every request body to this file, one JSON line each")
     args = parser.parse_args()
+    global record_path
+    record_path = args.record
     host, _, port = args.listen.rpartition(":")
     server = ThreadingHTTPServer((host, int(port)), Handler)
     server.daemon_threads = True
