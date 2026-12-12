@@ -1,0 +1,27 @@
+[project]
+name = "sentrypi-hagezi-normal-updater"
+version = "0.1.0"
+description = "Daily job that builds Squid's allow, block and HaGeZi Normal lists for SentryPi"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "sentrypi-common",
+    "click>=8.2",
+]
+
+[project.scripts]
+sentrypi-hagezi-normal-updater = "sentrypi_hagezi_normal_updater.cli:main"
+
+[tool.uv.sources]
+sentrypi-common = { workspace = true }
+
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+# The code sits directly in this folder, with no package folder inside it. These lines
+# install the folder's .py files as the `sentrypi_hagezi_normal_updater` package. Only those files are
+# installed: tests/, pyproject.toml and anything else in the folder stay out.
+[tool.setuptools]
+packages = ["sentrypi_hagezi_normal_updater"]
+package-dir = { sentrypi_hagezi_normal_updater = "." }
+include-package-data = false

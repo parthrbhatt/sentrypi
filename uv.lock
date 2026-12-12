@@ -6,6 +6,7 @@ requires-python = "==3.14.*"
 members = [
     "sentrypi-common",
     "sentrypi-decision-engine",
+    "sentrypi-hagezi-normal-updater",
     "sentrypi-squid-enforcer",
 ]
 
@@ -15,6 +16,7 @@ dev = [
     { name = "pytest-aiohttp", specifier = ">=1.1" },
     { name = "sentrypi-common", editable = "src/common" },
     { name = "sentrypi-decision-engine", editable = "src/decision-engine" },
+    { name = "sentrypi-hagezi-normal-updater", editable = "src/jobs/hagezi-normal-updater" },
     { name = "sentrypi-squid-enforcer", editable = "src/enforcers/squid" },
 ]
 
@@ -526,6 +528,21 @@ requires-dist = [
     { name = "dnspython", specifier = ">=2.7" },
     { name = "sentrypi-common", editable = "src/common" },
     { name = "typesafe-sdk", specifier = ">=0.7.6" },
+]
+
+[[package]]
+name = "sentrypi-hagezi-normal-updater"
+version = "0.1.0"
+source = { editable = "src/jobs/hagezi-normal-updater" }
+dependencies = [
+    { name = "click" },
+    { name = "sentrypi-common" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "click", specifier = ">=8.2" },
+    { name = "sentrypi-common", editable = "src/common" },
 ]
 
 [[package]]
