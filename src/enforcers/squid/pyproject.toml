@@ -1,0 +1,23 @@
+[project]
+name = "sentrypi-squid-enforcer"
+version = "0.1.0"
+description = "Squid external ACL helper that asks SentryPi's decision engine about each domain"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "click>=8.2",
+]
+
+[project.scripts]
+sentrypi-squid-enforcer = "sentrypi_squid_enforcer.cli:main"
+
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+# The code sits directly in this folder, with no package folder inside it. These lines
+# install the folder's .py files as the `sentrypi_squid_enforcer` package. Only those files are
+# installed: tests/, pyproject.toml and anything else in the folder stay out.
+[tool.setuptools]
+packages = ["sentrypi_squid_enforcer"]
+package-dir = { sentrypi_squid_enforcer = "." }
+include-package-data = false
