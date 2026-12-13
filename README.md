@@ -1,8 +1,6 @@
 # SentryPi
 
-SentryPi is a secure web gateway that runs on a Raspberry Pi and protects the home network. It uses AI in several ways to enforce security. Today it uses an AI decision model to judge domains the blocklists don't cover.
-
-Other uses of AI are planned. They are marked **planned** below and are not in this release. Behaviour, thresholds and file paths are specified in [docs/design.md](docs/design.md). This page is how to install, configure and run SentryPi.
+SentryPi is a secure web gateway that runs on a Raspberry Pi and protects the home network. It uses AI in several ways to enforce security.
 
 ## What it is and why
 
@@ -11,16 +9,6 @@ A device on the LAN sends its web traffic to Squid on the Pi. Squid blocks known
 The gateway is built so browsing survives a slow or unreachable model. Lists are enforced in Squid, so they keep working when the decision engine is down. A new domain waits up to 0.8 seconds for the Decision Model, then the request is allowed. That fail-open answer is cached for 30 seconds. The call keeps running for up to 3 seconds, so a late answer can still fill the cache. After five failures in a row the engine skips the model for 60 seconds and allows new domains at once.
 
 Decisions use the domain name only: the host from the CONNECT request or the Host header, plus a few DNS facts. HTTPS stays encrypted through the proxy. The block page explains why a plain-HTTP visit was blocked. Unblocking is an edit to the allow list.
-
-### Where AI is used
-
-**Today.** The Decision Model judges domains that your allow list, your blocklist and the HaGeZi Normal feed do not already cover. This release's model is Jev. For each new domain it returns three probabilities: what kind of site it is, how likely it is to be malicious, and whether the household policy says to block it. Thresholds in the config turn those probabilities into allow or block. The engine caches the result, so each domain is asked once per cache period.
-
-**Planned.**
-
-- **Choice of model.** You will be able to choose which decision model answers, the same way you choose Jev's provider today. Phase one ships Jev only. See [Decision/SystemOne models](docs/design.md#decisionsystemone-models-planned).
-- **Learning from overrides.** The decision log and your later edits to the allow list and blocklist will be used to tune the thresholds, then to train or fine-tune a small model on the Pi. That model would answer the common cases and leave the unknown ones to the hosted Decision Model. See [Phase two ideas](docs/design.md#phase-two-ideas).
-- **Richer facts for the same decision.** Domain age, certificate issuer and age, the hosting network, and how many devices have visited will be sent with the domain name. HTTPS stays encrypted. See [Phase two ideas](docs/design.md#phase-two-ideas).
 
 ## How it works
 
