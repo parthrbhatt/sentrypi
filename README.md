@@ -1,75 +1,69 @@
 # SentryPi
 
-A secure web gateway for a home network that runs on a Raspberry Pi. Squid blocks known ad, tracker and malware domains from lists, and a small local decision engine asks Jev about every domain no list covers. It decides on the domain only, never decrypts HTTPS, and fails open.
+SentryPi is a secure web gateway that runs on a Raspberry Pi and protects the home network. It uses AI in several ways to enforce security. Today it uses an AI decision model to judge domains the blocklists don't cover.
 
-The design is in [docs/design.md](docs/design.md), including why each part of the Squid config is there. Guidance for contributors and coding agents is in [AGENTS.md](AGENTS.md).
+Other uses of AI are planned. They are marked **planned** below and are not in this release. Behaviour, thresholds and file paths are specified in [docs/design.md](docs/design.md). This page is how to install, configure and run SentryPi.
 
-## Code layout
+## What it is and why
 
-The repo is a uv workspace, and each folder under `src/` is its own Python project with its own command:
+A device on the LAN sends its web traffic to Squid on the Pi. Squid blocks known ad, tracker and malware domains from lists. Every domain no list covers is judged by the Decision Model, which runs as a hosted service behind a small decision engine on the Pi.
 
-| Folder | Command | What it does |
-|---|---|---|
-| `src/common` | (none) | Code the others share: the config file and host name cleaning |
-| `src/decision-engine` | `sentrypi-decision-engine` | Decides whether a domain should be blocked, asking Jev when no list covers it |
-| `src/enforcers/squid` | `sentrypi-squid-enforcer` | The Squid external ACL helper; Squid starts it |
-| `src/jobs/hagezi-normal-updater` | `sentrypi-hagezi-normal-updater` | Builds Squid's lists daily from HaGeZi Normal and your own files |
+The gateway is built so browsing survives a slow or unreachable model. Lists are enforced in Squid, so they keep working when the decision engine is down. A new domain waits up to 0.8 seconds for the Decision Model, then the request is allowed. That fail-open answer is cached for 30 seconds. The call keeps running for up to 3 seconds, so a late answer can still fill the cache. After five failures in a row the engine skips the model for 60 seconds and allows new domains at once.
 
-Every command has `--help`. The rules for how the projects depend on each other are in [AGENTS.md](AGENTS.md#repo-layout).
+Decisions use the domain name only: the host from the CONNECT request or the Host header, plus a few DNS facts. HTTPS stays encrypted through the proxy. The block page explains why a plain-HTTP visit was blocked. Unblocking is an edit to the allow list.
 
-## Development
+### Where AI is used
 
-```sh
-uv sync
-uv run pytest
-uv run sentrypi-decision-engine serve --config deploy/config.example.toml
+**Today.** The Decision Model judges domains that your allow list, your blocklist and the HaGeZi Normal feed do not already cover. This release's model is Jev. For each new domain it returns three probabilities: what kind of site it is, how likely it is to be malicious, and whether the household policy says to block it. Thresholds in the config turn those probabilities into allow or block. The engine caches the result, so each domain is asked once per cache period.
+
+**Planned.**
+
+- **Choice of model.** You will be able to choose which decision model answers, the same way you choose Jev's provider today. Phase one ships Jev only. See [Decision/SystemOne models](docs/design.md#decisionsystemone-models-planned).
+- **Learning from overrides.** The decision log and your later edits to the allow list and blocklist will be used to tune the thresholds, then to train or fine-tune a small model on the Pi. That model would answer the common cases and leave the unknown ones to the hosted Decision Model. See [Phase two ideas](docs/design.md#phase-two-ideas).
+- **Richer facts for the same decision.** Domain age, certificate issuer and age, the hosting network, and how many devices have visited will be sent with the domain name. HTTPS stays encrypted. See [Phase two ideas](docs/design.md#phase-two-ideas).
+
+## How it works
+
+```text
+Device  →  Squid (:3128)  →  website
+              │  allow list, your blocklist, HaGeZi Normal
+              │  then bare-IP rules
+              ▼
+         squid helper  →  decision engine (:8080)
+                              cache, then the Decision Model
+              │
+              ▼
+         plain HTTP block: redirect to the block page on the Pi
+         HTTPS block: the connection fails
 ```
 
-Nothing in the tests needs a Pi, Squid or an API key: Jev and Squid are faked. GitHub Actions runs the same tests on every pull request and every push to `main`.
+Squid checks lists before it asks anyone else. The helper is a thin adapter: it calls `GET /v1/decide` and answers Squid with `OK` (block) or `ERR` (allow). Any timeout, error or missing key is `ERR` with a `failopen:` tag, so the request is allowed. The helper holds no policy and no cache.
 
-An end-to-end test also runs there: real Squid with `deploy/squid/squid.conf`, the helper, the decision engine and the list builder, with a fake Jev and fake websites, so it needs no internet and no key. Each check is one curl through the proxy. To run it yourself on a throwaway Ubuntu or Debian machine (it adds addresses to the loopback interface):
+The decision engine normalises the host name, answers from its cache, or asks the Decision Model. The request carries the host name, the registrable domain, the TLD, the CNAME chain and the household policy. URLs, paths and device addresses stay on the LAN.
 
-```sh
-sudo e2e/setup.sh
-uv sync
-e2e/run.sh
-```
+A visit to a bare IP address, such as `http://203.0.113.7/`, matches no domain list. The Decision Model is not asked. Squid logs those visits and, when you turn it on, blocks them unless the address is on the IP allow list. See [Operating and troubleshooting](#operating-and-troubleshooting).
 
-[docs/design.md](docs/design.md#automated-end-to-end-test) says what it covers.
+The flow, the Squid rules and the threshold table are in [Architecture](docs/design.md#architecture), [How a domain is decided](docs/design.md#how-a-domain-is-decided) and [Thresholds](docs/design.md#thresholds).
 
-## What's in `deploy/`
+## Requirements
 
-| File | Goes to |
-|---|---|
-| `config.example.toml` | `/etc/sentrypi/config.toml` |
-| `secrets.env.example` | `/etc/sentrypi/secrets.env` (mode 600, holds the API key) |
-| `lists/allow.txt`, `lists/block.txt`, `lists/allow-ip.txt` | `/etc/sentrypi/lists/` |
-| `squid/squid.conf` | `/etc/squid/squid.conf` |
-| `systemd/*` | `/etc/systemd/system/` |
-| `logrotate/sentrypi` | `/etc/logrotate.d/sentrypi` |
-| `proxy.pac` | wherever your devices can fetch it, for automatic proxy setup |
-| `bare-ip-report.sh` | stays in `/opt/sentrypi/deploy/`; sums up the bare-IP log |
+- **64-bit Raspberry Pi OS.** uv's Python 3.14 builds and the locked packages are arm64 only. `dpkg --print-architecture` must print `arm64`. (`uname -m` can print `aarch64` on a 32-bit system.)
+- **A 64-bit Pi:** Raspberry Pi 3, 3B+, 4, 400, 5, Zero 2 W, or Pi 2 v1.2. Raspberry Pi 1, Pi 2 v1.1, and the original Zero and Zero W cannot run that image.
+- **Squid 5 or 6**, as shipped by Raspberry Pi OS. Bookworm ships Squid 5.7 and Trixie ships Squid 6.
+- **About 1 GB of memory.** If Squid is tight with the full feed, switch the feed to HaGeZi Light (the comment in `deploy/config.example.toml` says how).
+- A LAN where each device can be set to use a proxy, or a PAC file. The examples use **192.168.4.2** for the Pi and **192.168.4.0/22** for the LAN, the Eero defaults. Use your own addresses wherever those appear.
 
-## Install on a Raspberry Pi
+## Install and setup
 
-### 1. Check the Pi can run 64-bit
+### 1. Check the Pi and name it
 
-SentryPi needs the **64-bit** edition of Raspberry Pi OS, because uv's Python 3.14 builds and the locked packages for the Pi are 64-bit (arm64) only.
-
-- **Can run it:** Raspberry Pi 3, 3B+, 4, 400, 5, Zero 2 W, and the Pi 2 v1.2.
-- **Can't:** Raspberry Pi 1, Pi 2 v1.1, and the original Zero and Zero W.
-
-A Pi from around 2016 is most likely a Pi 3, which works. 1 GB of memory is enough; if Squid's memory with the full feed is tight, switch the feed to HaGeZi Light (see the comment in `config.example.toml`).
-
-Flash **Raspberry Pi OS Lite (64-bit)** with Raspberry Pi Imager, then on the Pi check that the system really is 64-bit:
+Flash **Raspberry Pi OS Lite (64-bit)** with Raspberry Pi Imager. On the Pi:
 
 ```sh
 dpkg --print-architecture
 ```
 
-It must print `arm64`. (`uname -m` isn't enough: a 32-bit system on a Pi 4 can still report `aarch64`.)
-
-Name the Pi `sentrypi`, so devices can find it as **sentrypi.local**. Set the hostname in Raspberry Pi Imager's settings before flashing, or on the Pi:
+Name the Pi `sentrypi`, so devices can find it as **sentrypi.local**. Set the hostname in Raspberry Pi Imager before flashing, or on the Pi:
 
 ```sh
 sudo raspi-config nonint do_hostname sentrypi
@@ -78,7 +72,7 @@ sudo reboot
 
 Then check from a laptop with `ping sentrypi.local`.
 
-**Reserve a fixed address for the Pi** in your router (the Eero app calls this a reservation). Squid and the decision engine need that address in their config, because they check and listen on addresses, not names. It's also how to reach the Pi from devices that can't look up `.local` names, which includes many Android devices. These steps use **192.168.4.2** for that address and **192.168.4.0/22** for the LAN, the Eero defaults; use your own wherever they appear.
+Reserve a fixed address for the Pi in the router. Squid and the decision engine use that address in their config, because they match and listen on addresses. Devices that cannot look up `.local` names, which includes many Android devices, use the address too. These steps use **192.168.4.2**.
 
 ### 2. Install Squid, git and uv
 
@@ -88,29 +82,27 @@ sudo apt install -y squid git rsync
 squid -v | head -1
 ```
 
-Bookworm ships Squid 5.7 and Trixie ships Squid 6; both work. Install uv system-wide, so root and the engine can both use it:
+Install uv system-wide, so root and the engine can both use it:
 
 ```sh
 curl -LsSf https://astral.sh/uv/install.sh | sudo env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
 uv --version
 ```
 
-### 3. Get the code onto the Pi
-
-The repository is private, so the Pi needs your GitHub login to clone it. Either sign in with the GitHub CLI (`sudo apt install gh`, `gh auth login`, then `gh repo clone parthrbhatt/sentrypi ~/sentrypi`), or clone over HTTPS and give a fine-grained personal access token with read access to this one repository as the password:
+### 3. Clone the repository
 
 ```sh
 git clone https://github.com/parthrbhatt/sentrypi.git ~/sentrypi
 ```
 
-Then copy it to `/opt/sentrypi`, leaving out git's files so no login ends up there:
+Copy it to `/opt/sentrypi`. The copy omits the git checkout, any virtualenv and a previous Python install:
 
 ```sh
 sudo mkdir -p /opt/sentrypi
 sudo rsync -a --delete --exclude /.git --exclude /.venv --exclude /python ~/sentrypi/ /opt/sentrypi/
 ```
 
-### 4. Install Python 3.14 and SentryPi
+### 4. Install Python 3.14 and the programs
 
 ```sh
 sudo useradd --system --home /opt/sentrypi --shell /usr/sbin/nologin sentrypi
@@ -121,7 +113,7 @@ for cmd in sentrypi-decision-engine sentrypi-squid-enforcer sentrypi-hagezi-norm
 done
 ```
 
-Python goes in `/opt/sentrypi/python`, not in a home directory, because Squid starts the helper as its own `proxy` user and that user must be able to read it. The system Python is left alone. Check that the `proxy` user can run the Squid helper:
+Python goes in `/opt/sentrypi/python`, where Squid's `proxy` user can read it. The system Python is left as Raspberry Pi OS installed it. Check that `proxy` can run the helper:
 
 ```sh
 sudo -u proxy /opt/sentrypi/.venv/bin/sentrypi-squid-enforcer --help
@@ -138,8 +130,10 @@ sudo install -m 644 /opt/sentrypi/deploy/lists/allow.txt /opt/sentrypi/deploy/li
 ```
 
 - In `/etc/sentrypi/config.toml`, change `block_page = "192.168.4.2:8080"` to the address you reserved for the Pi.
-- In `/etc/sentrypi/secrets.env`, replace `sk-or-REPLACE_ME` with your OpenRouter key (`sudo nano /etc/sentrypi/secrets.env`). The file stays root-only; only systemd reads it.
-- Add your own domains to `/etc/sentrypi/lists/allow.txt` and `block.txt` whenever you like, then run `sudo sentrypi-hagezi-normal-updater`.
+- In `/etc/sentrypi/secrets.env`, replace `sk-or-REPLACE_ME` with your OpenRouter key (`sudo nano /etc/sentrypi/secrets.env`). The file stays root-only. Only systemd reads it.
+- Add domains to `/etc/sentrypi/lists/allow.txt` and `block.txt` whenever you like, then run `sudo sentrypi-hagezi-normal-updater`.
+
+Keys, policy text and list files are described under [Configuration](#configuration).
 
 ### 6. Start the decision engine
 
@@ -151,18 +145,18 @@ curl -s http://127.0.0.1:8080/healthz
 curl -s "http://127.0.0.1:8080/v1/decide?domain=example.com"
 ```
 
-The first `curl` prints the engine's health. The second asks Jev about example.com; if it says `failopen:nokey`, the key in `secrets.env` didn't load. `journalctl -u sentrypi-decision-engine` shows why.
+The first `curl` prints the engine's health. The second asks the Decision Model about example.com. `failopen:nokey` means the key in `secrets.env` did not load. `journalctl -u sentrypi-decision-engine` shows why.
 
 ### 7. Build the lists, then switch Squid over
 
-Build the lists first, because the new Squid config reads them:
+Build the lists first. The Squid config reads the built files:
 
 ```sh
 sudo sentrypi-hagezi-normal-updater --no-reload
 ls -l /etc/squid/sentrypi/
 ```
 
-Then install the SentryPi Squid config, keeping Debian's as a backup:
+Install the SentryPi Squid config. Debian's config is kept as a backup:
 
 ```sh
 sudo cp /etc/squid/squid.conf /etc/squid/squid.conf.debian
@@ -190,36 +184,80 @@ The timer rebuilds the lists at about 4 a.m. and reloads Squid. SentryPi's logs 
 
 ### 9. Point a device at it
 
-Test with a separate Chrome profile first (the test plan below). When you're happy, set a device's proxy to `sentrypi.local` port `3128`, or host `deploy/proxy.pac` somewhere the device can reach and give its address as the automatic proxy configuration URL. The PAC file goes direct when the Pi can't be reached, so a Pi that is off doesn't cut the device off.
+Test with a separate Chrome profile first ([On a device](#6-on-a-device)). When you are happy with it, set a device's proxy to `sentrypi.local` port `3128`, or host `deploy/proxy.pac` somewhere the device can fetch and give that URL as the automatic proxy configuration. The PAC file goes direct when the Pi cannot be reached, so a Pi that is off does not cut the device off the web.
 
-On a device that can't find `sentrypi.local` (many Android devices), use the Pi's reserved address instead, such as `192.168.4.2`, in the proxy setting or in a copy of the PAC file. Check with that device first: with the PAC file, a device that can't look up the name goes direct without any warning, so nothing is filtered.
+On a device that cannot find `sentrypi.local`, use the Pi's reserved address, such as `192.168.4.2`, in the proxy setting or in a copy of the PAC file. Check with that device first. With the PAC file, a device that cannot look up the name goes direct, and nothing is filtered.
 
-## Visits by bare IP address
+## Configuration
 
-A visit to an IP address instead of a name, such as `http://203.0.113.7/`, skips every domain list, and Jev can't judge a bare number. SentryPi blocks those visits unless the address is on your IP allow list, but it starts in log-only mode, because some apps, games, video calls, smart-home devices and update services do connect by address, and it's better to find them in a log than when something breaks.
+Config lives in `/etc/sentrypi/config.toml`, copied from `deploy/config.example.toml`. Every setting has a default. API keys stay in `/etc/sentrypi/secrets.env` (mode 600). The full key list is in the example file and in [docs/design.md](docs/design.md).
 
-1. **Log for a week.** `bare_ip = "log"` under `[lists]` in `/etc/sentrypi/config.toml` is the default. Every bare-IP visit that isn't on your IP allow list is let through and written to `/var/log/squid/bare-ip/bare-ip.log`.
+### Addresses, policy and thresholds
+
+- `block_page` under `[listen]` is the Pi's LAN address and port 8080, the same address as in `squid.conf`. The API under `[listen]` stays on `127.0.0.1:8080`. The engine refuses to start if that API is not a loopback address.
+- In `/etc/squid/squid.conf`, set the LAN range (`acl localnet`) and the Pi's address (the `sentrypi_ui` line and the four `deny_info` lines). Squid comments go on their own lines.
+- `[policy]` holds `household_policy`, `blocked_categories`, the thresholds and `version`. The version is written into every decision log line. The rules are in [Thresholds](docs/design.md#thresholds).
+- `[lists] bare_ip` is `"log"` (the default) or `"block"`. Changing it takes effect the next time the list builder runs.
+
+### Lists
+
+| File | Purpose |
+|---|---|
+| `/etc/sentrypi/lists/allow.txt` | Domains you allow even when a list or the Decision Model would block them |
+| `/etc/sentrypi/lists/block.txt` | Domains you block yourself |
+| `/etc/sentrypi/lists/allow-ip.txt` | Public IP addresses and ranges that may be visited directly |
+
+One name per line. `#` starts a comment. A domain covers its subdomains. After an edit, run `sudo sentrypi-hagezi-normal-updater`. The builder writes the files Squid actually reads, under `/etc/squid/sentrypi/`, and reloads Squid. Edit those built files only by changing the sources and running the builder again.
+
+`feed_url` under `[lists]` is HaGeZi Normal. The builder rejects a download that is the wrong size or full of invalid lines and keeps the last good copy.
+
+### Switching the Decision Model provider
+
+OpenRouter is the default. The setting is the `[jev]` table in `/etc/sentrypi/config.toml`. To use Vercel's AI Gateway or TypeSafe directly:
+
+1. Set `provider = "vercel"` (or `"typesafe"`) under `[jev]`. For TypeSafe, also fill in `model` under `[jev.typesafe]`.
+2. Put that provider's key in `/etc/sentrypi/secrets.env`, under the name in its `key_env` (`AI_GATEWAY_API_KEY` or `TYPESAFE_API_KEY`).
+3. `sudo systemctl restart sentrypi-decision-engine`.
+
+The saved cache survives the restart. Every decision log line records which provider and model answered. Base URLs, model names and key variables are in [Jev provider setting](docs/design.md#jev-provider-setting).
+
+## Operating and troubleshooting
+
+### Visits by bare IP address
+
+Some apps, games, video calls, smart-home devices and update services connect by address. Malware and phishing kits do too. SentryPi starts in log-only mode so you can see those visits before anything is blocked.
+
+1. **Log for a week.** `bare_ip = "log"` under `[lists]` is the default. Every bare-IP visit that is not on the IP allow list is allowed and written to `/var/log/squid/bare-ip/bare-ip.log`.
 2. **Read the report.**
 
    ```sh
    sudo /opt/sentrypi/deploy/bare-ip-report.sh
    ```
 
-   One line per address and port, busiest first: visits, address, port, last seen, the devices (LAN addresses) that made them, and Squid's results. It reads the rotated copies too.
-3. **Build the allow list.** Put each address or range that should keep working in `/etc/sentrypi/lists/allow-ip.txt` (`203.0.113.7`, `198.51.100.0/24`, `2001:db8::/32`), then run `sudo sentrypi-hagezi-normal-updater`. A whois lookup (`whois 203.0.113.7`) shows who owns an address you don't recognise. Anything on the allow list skips the log and the helper.
-4. **Switch blocking on.** Set `bare_ip = "block"` and run `sudo sentrypi-hagezi-normal-updater`. A blocked plain-HTTP visit shows SentryPi's block page; a blocked HTTPS visit fails like any other block. The log keeps recording every bare-IP visit not on the list, now with `TCP_DENIED`, so a device that breaks later shows up there. Set `bare_ip = "log"` and run the builder again to turn blocking off.
+   One line per address and port, busiest first: visits, address, port, last seen, the devices (LAN addresses) that made them, and Squid's results. Rotated copies are included.
+3. **Build the allow list.** Put each address or range that should keep working in `/etc/sentrypi/lists/allow-ip.txt` (`203.0.113.7`, `198.51.100.0/24`, `2001:db8::/32`), then run `sudo sentrypi-hagezi-normal-updater`. `whois 203.0.113.7` shows who owns an address you do not recognise. An address on the allow list skips the log and the helper.
+4. **Switch blocking on.** Set `bare_ip = "block"` and run `sudo sentrypi-hagezi-normal-updater`. A blocked plain-HTTP visit shows the block page. A blocked HTTPS visit fails like any other block. The log keeps recording every bare-IP visit not on the list, now with `TCP_DENIED`. Set `bare_ip = "log"` and run the builder again to return to logging.
 
-## Switching the Jev provider
+Details are in [Visits by bare IP address](docs/design.md#visits-by-bare-ip-address).
 
-OpenRouter is the default. To use Vercel's AI Gateway or TypeSafe directly:
+### Logs, updates and upgrades
 
-1. Set `provider = "vercel"` (or `"typesafe"`) under `[jev]` in `/etc/sentrypi/config.toml`. For TypeSafe, also fill in `model` under `[jev.typesafe]`.
-2. Put that provider's key in `/etc/sentrypi/secrets.env`, under the name in its `key_env` (`AI_GATEWAY_API_KEY` or `TYPESAFE_API_KEY`).
-3. `sudo systemctl restart sentrypi-decision-engine`.
+| Log | What it holds |
+|---|---|
+| `/var/log/squid/access.log` | One line per request, including the decision tag |
+| `/var/log/squid/bare-ip/bare-ip.log` | Bare-IP visits that are not on the IP allow list, kept eight weeks |
+| `/var/log/sentrypi/decisions.jsonl` | One line per Decision Model answer: facts, probabilities, model, latency, verdict, rule and policy version |
+| `/var/log/sentrypi/list-changes.jsonl` | Edits the builder saw in your allow, block and IP allow files |
 
-The saved cache survives the restart, and every decision log line records which provider and model answered.
+What each decision field is for is in [What to log](docs/design.md#what-to-log). `GET /healthz` on the Pi reports whether the engine is up and whether the circuit breaker is open. `GET /metrics` reports decision counts, cache hits, Decision Model latency and the fail-open count.
 
-## Upgrading
+To drop a cached decision for a domain and its subdomains, so the model is asked again:
+
+```sh
+curl -s -X POST "http://127.0.0.1:8080/v1/forget?domain=example.com"
+```
+
+Upgrade from a newer checkout of the repository:
 
 ```sh
 cd ~/sentrypi && git pull
@@ -231,9 +269,22 @@ sudo squid -k reconfigure
 
 `squid -k reconfigure` restarts the helpers so they run the new code. If a change touches files in `deploy/`, copy those again by hand.
 
-## On-device test plan
+### If something looks wrong
 
-This proves three things in order: Squid's rules work, the AI decision reaches Squid, and the gateway fails open. Run the curl commands from a laptop that can find `sentrypi.local`, or use the Pi's reserved address in their place. The reasons behind each check are in [docs/design.md](docs/design.md#testing-with-curl-and-chrome).
+| What you see | What to check |
+|---|---|
+| `curl http://127.0.0.1:8080/healthz` fails | `systemctl status sentrypi-decision-engine` and `journalctl -u sentrypi-decision-engine` |
+| A decision says `failopen:nokey` | The active provider's key in `/etc/sentrypi/secrets.env`, then `sudo systemctl restart sentrypi-decision-engine` |
+| `sudo squid -k parse` reports an error | `/etc/squid/squid.conf`. The previous file is `/etc/squid/squid.conf.debian` |
+| A new site is slow once, then fine | The 0.8 s budget. Repeated `failopen:timeout` lines mean the provider is not answering. Five failures open the circuit breaker and further new domains are allowed at once |
+| A site a list blocks should be allowed | Add it to `allow.txt` and run `sudo sentrypi-hagezi-normal-updater` |
+| Devices lose the web when the Pi is off | Point them at `deploy/proxy.pac`, which goes direct when the Pi cannot be reached |
+
+A Decision Model block is tagged `jev:block:` followed by its confidence. An allow from the model uses the same `jev:` prefix. `failopen:` means the engine allowed the request because no answer was available.
+
+## Testing
+
+Run the checks below from a laptop that can find `sentrypi.local`, or use the Pi's reserved address in their place. Why each Squid rule exists is in [Testing with curl and Chrome](docs/design.md#testing-with-curl-and-chrome).
 
 ### 1. Config and helper on their own
 
@@ -243,7 +294,7 @@ printf '0 example.com\n1 known-bad.example\n' | \
   /opt/sentrypi/.venv/bin/sentrypi-squid-enforcer --service http://127.0.0.1:8080
 ```
 
-Expect `0 ERR log=...` and `1 OK log=...`, in either order. (`known-bad.example` gets `OK` only if Jev blocks it; with no key, both come back `ERR log=failopen:...`.)
+Expect `0 ERR log=...` and `1 OK log=...`, in either order. `known-bad.example` gets `OK` when the Decision Model blocks it. With no key, both come back `ERR log=failopen:...`.
 
 ### 2. Squid rules with curl from a laptop on the LAN
 
@@ -256,46 +307,97 @@ Expect `0 ERR log=...` and `1 OK log=...`, in either order. (`known-bad.example`
 | `curl -x http://sentrypi.local:3128 -sI https://<a domain on your block list>` | curl reports the CONNECT tunnel failed: Squid answers 307, because `deny_info` turns the denial into a redirect |
 | `curl -x http://sentrypi.local:3128 -sI http://<a domain on your block list>` | 302 to `http://192.168.4.2:8080/blocked/list?d=...` (the Pi's reserved address, from squid.conf) |
 
-After each, `sudo tail /var/log/squid/access.log` should show the domain and the tag. For the CONNECT lines, check that the logged domain is the bare host, with no `:443`, which confirms `%>rd` on this Squid version.
+After each, `sudo tail /var/log/squid/access.log` should show the domain and the tag. For the CONNECT lines, the logged domain is the bare host, with no `:443`.
 
 ### 3. Blocklists
 
-- `curl -x http://sentrypi.local:3128 -sI https://doubleclick.net` and `https://ad.doubleclick.net` both fail once the feed is loaded (Squid answers the CONNECT with 307). That confirms a leading dot matches subdomains for CONNECT. The log tag is empty, because no helper was asked.
+- `curl -x http://sentrypi.local:3128 -sI https://doubleclick.net` and `https://ad.doubleclick.net` both fail once the feed is loaded (Squid answers the CONNECT with 307). The log tag is empty, because the helper was not asked.
 - Add `doubleclick.net` to `/etc/sentrypi/lists/allow.txt`, run `sudo sentrypi-hagezi-normal-updater`, and the same curl succeeds. Take it out again afterwards.
-- Put both `example.com` and `ads.example.com` in `block.txt` and run `sudo sentrypi-hagezi-normal-updater`: Squid must still be running (`systemctl status squid`), which proves the builder removes overlaps. Take them out again.
-- Feed the builder a bad download: set `feed_url` in `config.toml` to a small file such as `https://raw.githubusercontent.com/hagezi/dns-blocklists/main/README.md` and run `sudo sentrypi-hagezi-normal-updater`. It must log that the feed was rejected, keep the previous `feed.squid` and leave Squid running. Put `feed_url` back.
-- Note Squid's memory with `ps -o rss -C squid` before and after loading the feed, to see what the list really costs on the Pi.
+- Put both `example.com` and `ads.example.com` in `block.txt` and run `sudo sentrypi-hagezi-normal-updater`. Squid must still be running (`systemctl status squid`). Take them out again.
+- Point `feed_url` in `config.toml` at a small file such as `https://raw.githubusercontent.com/hagezi/dns-blocklists/main/README.md` and run `sudo sentrypi-hagezi-normal-updater`. The run logs that the feed was rejected, keeps the previous `feed.squid` and leaves Squid running. Put `feed_url` back.
+- Note Squid's memory with `ps -o rss -C squid` before and after loading the feed.
 
-### 3b. Bare IP addresses
+### 4. Bare IP addresses
 
 Use any public address, such as one from `dig +short example.com`.
 
 - In log-only mode (the default), `curl -x http://sentrypi.local:3128 -sI http://<address>/` gets the site's answer, `sudo tail /var/log/squid/bare-ip/bare-ip.log` shows the visit with your laptop's address, and `sudo /opt/sentrypi/deploy/bare-ip-report.sh` lists it.
-- Set `bare_ip = "block"` in `config.toml` and run `sudo sentrypi-hagezi-normal-updater`: the same curl gets a 302 to `http://192.168.4.2:8080/blocked/ip?d=<address>`, and `curl -x http://sentrypi.local:3128 -sI https://<address>/` fails with 307. `curl -x http://sentrypi.local:3128 -sI http://example.com` still works.
-- Put the address on `/etc/sentrypi/lists/allow-ip.txt` and run the builder: both curls work again, and the bare-IP log gets no new line. Take the address out and set `bare_ip` back to `"log"` afterwards, until your week of logging is done.
+- Set `bare_ip = "block"` in `config.toml` and run `sudo sentrypi-hagezi-normal-updater`. The same curl gets a 302 to `http://192.168.4.2:8080/blocked/ip?d=<address>`, and `curl -x http://sentrypi.local:3128 -sI https://<address>/` fails with 307. `curl -x http://sentrypi.local:3128 -sI http://example.com` still works.
+- Put the address on `/etc/sentrypi/lists/allow-ip.txt` and run the builder. Both curls work again, and the bare-IP log gets no new line. Take the address out and set `bare_ip` back to `"log"` afterwards, until the week of logging is done.
 
-### 4. Fail open
+### 5. Fail open
 
-- **Service down:** `sudo systemctl stop sentrypi-decision-engine`, then curl a domain not seen before. Expect 200 and a log tag `failopen:refused`. Start it again afterwards.
-- **Jev slow:** point the active provider's `base_url` in `config.toml` at an address that never answers, such as `http://10.255.255.1`, and restart the decision engine. Expect new sites to load about 0.8 seconds late with `failopen:timeout`, then without delay once the circuit breaker opens after five failures. Put `base_url` back.
-- **Queue overflow:** on a test config, change the `external_acl_type` settings to `children-max=1 children-startup=1 children-idle=1 concurrency=1 queue-size=1`, add `--test-delay 2` to the end of the helper command (it sleeps 2 seconds before each answer), run `sudo squid -k reconfigure`, and fire 20 requests for new domains at once:
+- **Service down.** `sudo systemctl stop sentrypi-decision-engine`, then curl a domain not seen before. Expect 200 and a log tag `failopen:refused`. Start the engine again afterwards.
+- **Decision Model slow.** Point the active provider's `base_url` in `config.toml` at an address that never answers, such as `http://10.255.255.1`, and restart the decision engine. Expect new sites to load about 0.8 seconds late with `failopen:timeout`, then with no extra delay once the circuit breaker opens after five failures. Put `base_url` back.
+- **Queue overflow.** On a test config, change the `external_acl_type` settings to `children-max=1 children-startup=1 children-idle=1 concurrency=1 queue-size=1`, add `--test-delay 2` to the end of the helper command (it sleeps 2 seconds before each answer), run `sudo squid -k reconfigure`, and fire 20 requests for new domains at once:
 
   ```sh
   for i in $(seq 1 20); do curl -x http://sentrypi.local:3128 -s -o /dev/null -w "%{http_code}\n" "http://test$i-$RANDOM.example.com/" & done; wait
   ```
 
-  None should be 403. These made-up names don't exist, so 503 from Squid is the expected answer. If any get 403, Squid treats an overflowing queue as a deny on this version, and the AI rule needs restructuring before going live. Put the config back and reconfigure.
+  None should be 403. These names do not exist, so 503 from Squid is the expected answer. If any get 403, Squid treats an overflowing queue as a deny on this version, and the AI rule needs restructuring before you rely on it. Put the config back and reconfigure.
 
-### 5. Chrome
+### 6. On a device
 
-Use a separate profile so normal browsing is untouched:
+Use a separate Chrome profile so ordinary browsing is left untouched:
 
 ```sh
 google-chrome --user-data-dir=/tmp/sentrypi-test --proxy-server="http://sentrypi.local:3128"
 ```
 
-On a Mac, the same flags work with `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`. Browse normally for a day and watch `/var/log/sentrypi/decisions.jsonl`. A blocked HTTPS site shows ERR_TUNNEL_CONNECTION_FAILED; a blocked HTTP site shows SentryPi's block page.
+On a Mac, the same flags work with `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`. Browse for a day and watch `/var/log/sentrypi/decisions.jsonl`. A blocked HTTPS site shows ERR_TUNNEL_CONNECTION_FAILED. A blocked HTTP site shows SentryPi's block page.
 
-### 6. Resource use
+### 7. Resource use
 
 After a day of traffic, check `systemctl status squid sentrypi-decision-engine` and `squidclient mgr:info` (from the `squidclient` package). Expect tens of megabytes for Squid with caching off.
+
+### Automated tests
+
+From a checkout, on any machine with uv:
+
+```sh
+uv sync
+uv run pytest
+uv run sentrypi-decision-engine serve --config deploy/config.example.toml
+```
+
+The pytest suite mocks the Decision Model. It needs no Pi, no Squid and no API key. GitHub Actions runs it, and the end-to-end job, on every pull request and every push to `main`.
+
+The end-to-end test runs real Squid with `deploy/squid/squid.conf`, the helper, the decision engine and the list builder. The Decision Model and the websites are mocks, so it needs no internet and no key. Each check is one curl through the proxy. On a throwaway Ubuntu or Debian machine (it adds addresses to the loopback interface):
+
+```sh
+sudo e2e/setup.sh
+uv sync
+e2e/run.sh
+```
+
+What that job covers is in [Automated end-to-end test](docs/design.md#automated-end-to-end-test). Guidance for people changing the code is in [AGENTS.md](AGENTS.md).
+
+## Roadmap and limitations
+
+### This release
+
+- Explicit forward proxy only. Each device uses proxy settings or the PAC file. Apps that ignore proxy settings bypass the gateway.
+- One Decision Model, Jev, reached through OpenRouter, Vercel AI Gateway or TypeSafe direct. No model runs on the Pi.
+- Domain-name decisions. A host is allowed or blocked as a whole. HTTPS stays encrypted, and a decision covers that whole host.
+- Fail open when the decision engine or the Decision Model answers too late or not at all. Lists still apply.
+- The block page is plain HTTP. Unblocking is an edit to the allow list. Blocked HTTPS fails the tunnel.
+- Visits by bare IP address are Squid's job. They are logged first, and blocked only after you set `bare_ip = "block"`.
+- One policy for the whole LAN. There is no per-device policy, sign-in or dashboard.
+
+Risks and the choices already made are in [Risks and decisions](docs/design.md#risks-and-decisions).
+
+### Planned
+
+- Choose which decision model answers, then a small on-Pi model trained from the decision log and from allow and block edits, plus richer facts alongside the domain name. HTTPS stays encrypted.
+- A DNS enforcer on the same decision engine, so the Pi can cover apps that ignore proxy settings when the router hands out the Pi as DNS.
+- WireGuard, so a phone away from home can use the same decisions.
+- Per-device policy, so different devices can follow different rules.
+- A small dashboard for recent blocks, latency and fail-open counts.
+- A Debian package or an image for a fresh Pi.
+
+Those items are ideas for later. They are written up in [Phase two ideas](docs/design.md#phase-two-ideas) and [Deployment models](docs/design.md#deployment-models).
+
+## Licence
+
+SentryPi is released under the MIT licence. See [LICENSE](LICENSE).
