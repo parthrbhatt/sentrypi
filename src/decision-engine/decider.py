@@ -100,17 +100,23 @@ class Decider:
                 facts: dict[str, Any] = await self.facts.build(host)
                 answer = await self.jev.ask(facts)
         except Exception as e:
+            latency = time.monotonic() - start
             self.breaker.fail()
             self.metrics.jev(ok=False)
             log.warning("jev failed", domain=host.name, error=f"{type(e).__name__}: {e}",
-                        latency_ms=round((time.monotonic() - start) * 1000, 1))
+                        latency_ms=round(latency * 1000, 1), late=latency > self.cfg.jev.budget)
             raise
         latency = time.monotonic() - start
         self.breaker.ok()
         self.metrics.jev(ok=True, latency=latency)
         d = self.policy.apply(host.name, answer)
         self.cache.put(host.name, d)
-        self.log.write(facts, answer, d, latency, req_id)
+        late = latency > self.cfg.jev.budget
+        self.log.write(facts, answer, d, latency, req_id, late)
+        log.info("jev", domain=host.name, provider=self.jev.provider, model=answer.model,
+                 verdict=d.verdict, rule=d.rule, tag=d.tag, latency_ms=round(latency * 1000, 1),
+                 input_tokens=answer.input_tokens, output_tokens=answer.output_tokens, cost=answer.cost,
+                 late=late)
         return d
 
     async def aclose(self) -> None:

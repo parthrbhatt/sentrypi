@@ -24,7 +24,7 @@ class DecisionLog:
         self._warned = False
 
     def write(self, facts: dict[str, Any], answer: JevAnswer, decision: Decision, latency: float,
-              req_id: str | None = None) -> None:
+              req_id: str | None = None, late: bool = False) -> None:
         line = {
             "time": round(time.time(), 3),
             "req_id": req_id,
@@ -39,6 +39,7 @@ class DecisionLog:
             "input_tokens": answer.input_tokens,
             "output_tokens": answer.output_tokens,
             "cost": answer.cost,
+            "late": late,
             "verdict": decision.verdict,
             "rule": decision.rule,
             "tag": decision.tag,

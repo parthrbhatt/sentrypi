@@ -137,6 +137,15 @@ decision_log_req_id() {
     python3 -c 'import json,sys; print(*[d["req_id"] for d in map(json.loads, open(sys.argv[1])) if d["host"] == sys.argv[2]])' \
         "$WORK/decisions.jsonl" "$1"
 }
+# One host's line in decisions.jsonl, or {}.
+decision_line() {
+    python3 -c 'import json,sys; print(json.dumps(next((d for d in map(json.loads, open(sys.argv[1])) if d["host"] == sys.argv[2]), {})))' \
+        "$WORK/decisions.jsonl" "$1"
+}
+# The engine's "jev" log line (one per Jev answer) for one request ID, or {}.
+jev_event() {
+    engine_log "$1" | python3 -c 'import json,sys; print(json.dumps(next((e for e in map(json.loads, sys.stdin) if e["event"] == "jev"), {})))'
+}
 
 # ---- Setup
 
@@ -460,6 +469,11 @@ test_jev() {
     check "at the default log level, the helper logged nothing for that successful lookup" "" "$(helper_log "$rid")"
     check "nor for any other successful lookup" "" "$(cat "$WORK/log/cache.log" "$WORK/squid.log" 2>/dev/null | grep -F '"event": "lookup"')"
     check "the decision log has Jev's answer under that ID" "$rid" "$(decision_log_req_id ads.e2e.test)"
+    check "the engine logged Jev's answer with its telemetry under that ID" \
+        "ads.e2e.test block category fake/jev-e2e 100 3 0.0 False True" \
+        "$(jev_event "$rid" | json '" ".join(map(str, [d.get("domain"), d.get("verdict"), d.get("rule"), d.get("model"), d.get("input_tokens"), d.get("output_tokens"), d.get("cost"), d.get("late"), isinstance(d.get("latency_ms"), (int, float))]))')"
+    check "the decision log records Jev's latency, tokens, cost and that it wasn't late" "block category fake/jev-e2e 100 3 0.0 False" \
+        "$(decision_line ads.e2e.test | json '" ".join(map(str, [d.get("verdict"), d.get("rule"), d.get("model"), d.get("input_tokens"), d.get("output_tokens"), d.get("cost"), d.get("late")]))')"
     check "a likely malware site is refused over CONNECT" 307 "$(connect_status malware.e2e.test:443)"
     check "infrastructure is allowed" 200 "$(connect_status cdn.e2e.test:443)"
     check_contains "Squid logs the allow" "jev:allow:" "$(squid_tag cdn.e2e.test)"
@@ -509,11 +523,19 @@ test_fail_open() {
     sleep 1.2
     check "the late answer still reaches the cache" "block True" \
         "$(decide slow.e2e.test | json 'd["verdict"] + " " + str(d["cached"])')"
+    rid=$(squid_req_id slow.e2e.test)
+    check "the late answer is logged as late under the request that asked" "$rid True block" \
+        "$(jev_event "$rid" | json '" ".join(map(str, [d.get("req_id"), d.get("late"), d.get("verdict")]))')"
+    check "and recorded as late in the decision log" "$rid True" \
+        "$(decision_line slow.e2e.test | json '" ".join(map(str, [d.get("req_id"), d.get("late")]))')"
 
     check "a Jev that never answers lets the site through" 200 "$(http_status http://hang.e2e.test/)"
     check_contains "with a timeout tag" "failopen:timeout" "$(squid_tag hang.e2e.test)"
+    rid=$(squid_req_id hang.e2e.test)
     # Let the hung call reach its 3 s timeout, then a good answer resets the breaker's count.
     sleep 2.5
+    check_contains "the Jev call that timed out is logged as a late failure under its request ID" '"late": true' \
+        "$(engine_log "$rid" | grep -F '"event": "jev failed"')"
     check "a good answer after that" 200 "$(http_status http://allowed2.e2e.test/)"
 
     log "Circuit breaker"
