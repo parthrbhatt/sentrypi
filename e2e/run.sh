@@ -122,6 +122,22 @@ squid_tag() {
     printf '%s' "$tag"
 }
 
+# The request ID Squid logged for a domain's newest request: the helper's req_id kv-pair, or "-".
+squid_req_id() {
+    squid_tag "$1" >/dev/null
+    awk -v d="$1" '$7 == d { r = $9 } END { print r }' "$WORK/log/access.log" 2>/dev/null
+}
+# Every req_id Squid logged for a domain, one per line.
+squid_req_ids() { awk -v d="$1" '$7 == d { print $9 }' "$WORK/log/access.log" | sort -u; }
+# The helper's JSON log lines (its stderr, which Squid writes to cache.log) for one request ID.
+helper_log() { cat "$WORK/log/cache.log" "$WORK/squid.log" 2>/dev/null | grep -F "\"req_id\": \"$1\""; }
+# The engine's JSON log lines for one request ID.
+engine_log() { grep -F "\"req_id\": \"$1\"" "$WORK/engine.log"; }
+decision_log_req_id() {
+    python3 -c 'import json,sys; print(*[d["req_id"] for d in map(json.loads, open(sys.argv[1])) if d["host"] == sys.argv[2]])' \
+        "$WORK/decisions.jsonl" "$1"
+}
+
 # ---- Setup
 
 preflight() {
@@ -348,6 +364,7 @@ test_lists() {
     check "your allow list beats Jev" 200 "$(http_status http://myallow.e2e.test/)"
     check "your allow list beats your blocklist" 200 "$(http_status http://both.e2e.test/)"
     check "listed domains never reach the helper (no tag in Squid's log)" "-" "$(squid_tag myblock.e2e.test)"
+    check "nor a request ID" "-" "$(squid_req_id myblock.e2e.test)"
     local asked=0
     for d in myallow.e2e.test myblock.e2e.test ads.myblock.e2e.test both.e2e.test feed.e2e.test www.feed.e2e.test; do
         asked=$((asked + $(jev_calls "$d")))
@@ -429,6 +446,17 @@ test_jev() {
     check_contains "the AI block page gives Jev's reason" "Advertising or tracking" "$(block_page http://ads.e2e.test/)"
     check_contains "through the proxy too" "Advertising or tracking" "$(http_body -L http://ads.e2e.test/)"
     check_contains "Squid logs the helper's tag" "jev:block:" "$(squid_tag ads.e2e.test)"
+    local rid
+    rid=$(squid_req_id ads.e2e.test)
+    if [[ "$rid" =~ ^[0-9a-f]{16}$ ]]; then
+        pass "Squid logs the helper's request ID at the end of the line ($rid)"
+    else
+        fail "Squid logs the helper's request ID at the end of the line" "got '$rid'"
+    fi
+    check "repeat visits answered from Squid's helper cache log the same ID" "$rid" "$(squid_req_ids ads.e2e.test)"
+    check_contains "the engine logged its decision under that ID" '"domain": "ads.e2e.test"' "$(engine_log "$rid")"
+    check_contains "the helper logged its lookup under that ID" '"event": "lookup"' "$(helper_log "$rid")"
+    check "the decision log has Jev's answer under that ID" "$rid" "$(decision_log_req_id ads.e2e.test)"
     check "a likely malware site is refused over CONNECT" 307 "$(connect_status malware.e2e.test:443)"
     check "infrastructure is allowed" 200 "$(connect_status cdn.e2e.test:443)"
     check_contains "Squid logs the allow" "jev:allow:" "$(squid_tag cdn.e2e.test)"
@@ -500,6 +528,9 @@ test_fail_open() {
     wait "$ENGINE_PID" 2>/dev/null
     check "with the engine stopped, a new site is let through" 200 "$(http_status http://down.e2e.test/)"
     check_contains "with the helper's refused tag" "failopen:refused" "$(squid_tag down.e2e.test)"
+    local rid
+    rid=$(squid_req_id down.e2e.test)
+    check_contains "and a request ID the helper logged with the reason" '"reason": "refused"' "$(helper_log "$rid")"
 }
 
 setup

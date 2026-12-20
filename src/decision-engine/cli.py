@@ -1,8 +1,5 @@
 """The `sentrypi-decision-engine` command."""
 
-import logging
-import sys
-
 import click
 
 from sentrypi_common.config import DEFAULT_CONFIG_PATH
@@ -20,7 +17,6 @@ def main() -> None:
     blocklist and the ad and tracker feed first; the engine sees only the domains no list
     covers, and asks Jev about each one it hasn't seen recently.
     """
-    logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s")
 
 
 @main.command()
@@ -33,13 +29,15 @@ def serve(config_path: str) -> None:
 
     Listens on [listen] api (127.0.0.1:8080 by default) for GET /v1/decide?domain=,
     and on [listen] block_page, if set, for the block pages. The Jev API key is read
-    from the environment variable named by the active provider's key_env.
+    from the environment variable named by the active provider's key_env. Logs go to
+    stderr as JSON lines, one per decision.
     """
     from sentrypi_common import config
-    from sentrypi_decision_engine import service
+    from sentrypi_decision_engine import logs, service
 
     try:
         cfg = config.load(config_path)
     except config.ConfigError as e:
         raise click.ClickException(str(e)) from e
+    logs.configure()
     service.main(cfg)

@@ -67,7 +67,7 @@ Each project keeps its tests in its own `tests/` folder. Tests run on any laptop
 - Don't add a package folder inside a project. Each project's `pyproject.toml` maps its folder to its import name under `[tool.setuptools]`; keep `include-package-data = false` so only the `.py` files are installed.
 - `src/decision-engine` and the enforcers never import each other, in either direction. They meet only over the HTTP API. Either may depend on `sentrypi-common`.
 - Shared code goes in `src/common` only when two or more projects use it.
-- Each project declares only the dependencies it uses. The Squid enforcer depends on click alone, so Squid can restart it quickly.
+- Each project declares only the dependencies it uses. The Squid enforcer depends on click and structlog alone (both pure Python), so Squid can restart it quickly.
 - A new enforcer (such as DNS) goes in its own folder under `src/enforcers/`; a new scheduled job goes in its own folder under `src/jobs/`. Add it to `members` in the root `pyproject.toml`.
 
 Names: **SentryPi** in prose. Projects are `sentrypi-<name>`, their packages `sentrypi_<name>` and their commands match the project name. The system user and paths are `sentrypi` (`/opt/sentrypi`, `/etc/sentrypi`, `/var/lib/sentrypi`, `/var/log/sentrypi`). The original design doc's `gateway`/`gatewayd` names map to these; `docs/design.md` already uses the new ones.
@@ -99,10 +99,11 @@ CI runs the same `uv sync --locked` and `uv run pytest` on Python 3.14 for every
 ## Coding conventions
 
 - Python 3.14 syntax and standard library first (`tomllib`, `sqlite3`, `asyncio.timeout`, `ipaddress`). Type hints on public functions.
-- Keep the Squid helper's imports light: only the standard library and click, because Squid restarts helpers on every reload. A test checks that it loads no aiohttp, SDK or shared code.
+- Keep the Squid helper's imports light: only the standard library, click and structlog, because Squid restarts helpers on every reload. A test checks that it loads no aiohttp, SDK, shared code, or the optional packages structlog would pick up if installed (rich, colorama, better_exceptions).
+- Logs are structlog JSON lines on stderr, one event per helper lookup and per engine decision, carrying the `req_id` that also ends each access.log line. Add fields to that event rather than new lines. The helper's stdout is for protocol lines only.
 - Commands use click, with help text for every command and option. The Squid helper prints nothing to stdout but protocol lines and never prompts.
 - No blocking calls on the event loop in the decision engine. File writes in the hot path must be small.
-- Don't add a dependency without a reason in the PR description. Current sets: common has `idna`, `publicsuffixlist`; the decision engine has `aiohttp`, `click`, `dnspython`, `typesafe-sdk`; the Squid enforcer has `click`; the HaGeZi job has `click`. Dev: `pytest`, `pytest-aiohttp`.
+- Don't add a dependency without a reason in the PR description. Current sets: common has `idna`, `publicsuffixlist`; the decision engine has `aiohttp`, `click`, `dnspython`, `structlog`, `typesafe-sdk`; the Squid enforcer has `click`, `structlog`; the HaGeZi job has `click`. Dev: `pytest`, `pytest-aiohttp`.
 - Squid config: comments go on their own lines. Squid doesn't support comments at the end of a line, and neither do systemd unit files.
 - Logs and the cache file are written rarely, to spare the SD card.
 

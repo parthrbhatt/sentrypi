@@ -5,14 +5,15 @@ line, so logrotate can move it without a signal; Jev decisions are rare enough f
 """
 
 import json
-import logging
 import time
 from typing import Any
+
+import structlog
 
 from sentrypi_decision_engine.decision import Decision
 from sentrypi_decision_engine.policy import JevAnswer
 
-log = logging.getLogger(__name__)
+log = structlog.get_logger(__name__)
 
 
 class DecisionLog:
@@ -22,9 +23,11 @@ class DecisionLog:
         self.policy_version = policy_version
         self._warned = False
 
-    def write(self, facts: dict[str, Any], answer: JevAnswer, decision: Decision, latency: float) -> None:
+    def write(self, facts: dict[str, Any], answer: JevAnswer, decision: Decision, latency: float,
+              req_id: str | None = None) -> None:
         line = {
             "time": round(time.time(), 3),
+            "req_id": req_id,
             "host": decision.domain,
             "facts": facts,
             "category": answer.category,
@@ -49,5 +52,5 @@ class DecisionLog:
                 f.write(json.dumps(line, separators=(",", ":")) + "\n")
         except OSError as e:
             if not self._warned:
-                log.warning("can't write the decision log %s: %s", self.path, e)
+                log.warning("decision log write failed", path=self.path, error=f"{type(e).__name__}: {e}")
                 self._warned = True

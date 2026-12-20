@@ -1,11 +1,8 @@
 """The `sentrypi-squid-enforcer` command, which Squid starts as an external ACL helper.
 
 Squid drives it over stdin and stdout, so it never prompts or prints anything to stdout
-but protocol lines. Logs go to stderr, which Squid writes to cache.log.
+but protocol lines. Logs go to stderr as JSON lines, which Squid writes to cache.log.
 """
-
-import logging
-import sys
 
 import click
 
@@ -37,7 +34,7 @@ def main(service: str, timeout: float, test_delay: float) -> None:
     external_acl_type ai_gate concurrency=64 ... %>rd \\
         /opt/sentrypi/.venv/bin/sentrypi-squid-enforcer --service http://127.0.0.1:8080
     """
-    from sentrypi_squid_enforcer import helper
+    from sentrypi_squid_enforcer import helper, logs
 
-    logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s")
+    logs.configure()
     helper.main(service, timeout, test_delay)

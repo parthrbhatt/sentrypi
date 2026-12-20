@@ -145,8 +145,9 @@ cache_mem 8 MB
 forwarded_for delete
 via off
 
-# ---- Logging: one line per request, with the helper's decision tag
-logformat gw %ts.%03tu %6tr %>a %Ss/%03>Hs %<st %rm %>rd %ea
+# ---- Logging: one line per request, with the helper's decision tag and request ID
+# req_id is the helper's kv-pair, also in the helper's and the engine's logs; "-" if no helper was asked.
+logformat gw %ts.%03tu %6tr %>a %Ss/%03>Hs %<st %rm %>rd %ea %note{req_id}
 access_log daemon:/var/log/squid/access.log logformat=gw
 # Every visit by a bare IP address that isn't on your IP allow list, whether or not it was
 # blocked: time, device, method, address, port, result. Build allow-ip.txt from it before
@@ -174,6 +175,7 @@ coredump_dir /var/spool/squid
 - **forwarded_for delete and via off:** websites don't learn the device's LAN address or that a proxy is in use.
 - **Bare IP addresses:** a request whose host is an IP address, such as `http://203.0.113.7/` or `CONNECT 203.0.113.7:443`, matches no domain list, and Jev can't judge a number. See "Visits by bare IP address" below.
 - **%ea in the log:** the helper returns a short tag such as `log=jev:block:0.91` so every Squid log line says why it was decided.
+- **%note{req_id} at the end of the log line:** the request ID the helper returned as `req_id=` (see "Request IDs" below), so a Squid line leads to the helper's and the engine's log lines for the same lookup. It's last so the fields before it keep their positions. Requests Squid decides itself (your lists, the feed, bare IP addresses) never reach the helper and log `-`.
 
 Two things to confirm on the real Pi: that `%>rd` gives the bare host for CONNECT on the installed Squid version, and that a full helper queue really allows rather than denies. Both are in the test plan below.
 
@@ -237,8 +239,8 @@ The helper is a thin adapter: it turns Squid's line protocol into an HTTP call t
 8 ads.tracker.example
 
 # helper -> Squid: same channel ID, a result, optional key=value pairs; any order
-8 OK log=jev:block:0.93 message="Ad%20tracker"
-7 ERR log=list:allow
+8 OK log=jev:block:0.93 message="Ad%20tracker" req_id=3f9a0c1e7b2d4a65
+7 ERR log=jev:allow:0.90 req_id=0d4c8e2f9a1b3c57
 ```
 
 | Result | Meaning to Squid | When the helper sends it |
@@ -247,16 +249,20 @@ The helper is a thin adapter: it turns Squid's line protocol into an HTTP call t
 | ERR | `ai_blocked` doesn't match, so the request is allowed | The engine said allow, or anything went wrong (timeout, service down, bad reply) |
 | BH | Helper failure | Never. Squid 4 and 5 retry BH answers, and older releases could crash after too many retries, so failure is reported as ERR plus a `log=failopen:...` tag instead |
 
-`log=` ends up in the access log as `%ea`; `message=` is available to error pages as `%o`. Values must be URL-escaped or quoted.
+`log=` ends up in the access log as `%ea`; `message=` is available to error pages as `%o`; `req_id=` is stored as a transaction annotation and logged with `%note{req_id}`. Values must be URL-escaped or quoted.
 
 **Helper behaviour**
 
 1. Read a line from stdin, split it into channel ID and domain, URL-unescape the domain.
 2. Start an asyncio task for that line, so answers can go back out of order.
-3. Call `GET http://127.0.0.1:8080/v1/decide?domain=<domain>` with a 1.5 second deadline.
-4. Write `<id> OK ...` or `<id> ERR ...` through a single writer and flush after every line.
-5. On timeout, connection refused or a malformed reply, write `<id> ERR log=failopen:<reason>`.
+3. Make a new request ID, then call `GET http://127.0.0.1:8080/v1/decide?domain=<domain>` with it in `X-Request-ID` and a 1.5 second deadline.
+4. Write `<id> OK ... req_id=<request ID>` or `<id> ERR ... req_id=<request ID>` through a single writer and flush after every line.
+5. On timeout, connection refused or a malformed reply, write `<id> ERR log=failopen:<reason> req_id=<request ID>`.
 6. On stdin EOF, exit; Squid restarts helpers itself.
+
+**Request IDs.** Each lookup gets 16 random hex characters. The helper sends the ID to the engine as `X-Request-ID`, puts it on its own log line for the lookup, timeouts and errors included, and returns it to Squid as `req_id=` on every OK and ERR, fail-open ones too. The ID only ever travels back to Squid, never into the external ACL's input: Squid keys its helper cache on that input, so a per-request value there would make every request a cache miss. Squid caches the kv-pairs with the answer, so a request answered from Squid's cache logs the ID of the lookup that made the decision.
+
+**Logs.** The helper writes one JSON line per lookup to stderr, which Squid puts in `cache.log`: `req_id`, `domain`, `verdict`, `tag`, `source`, `cached`, HTTP `status` and `latency_ms`, or `event: failopen` with its `reason`. Stdout carries protocol lines only.
 
 Squid passes only the domain (`%>rd`), not the client address. Adding `%>a` would let the engine decide per device, but it also makes Squid cache per device, so it waits for phase two.
 
@@ -313,11 +319,12 @@ The decision engine, the helper and the list builder are all Python 3.14. The wo
 | publicsuffixlist | Registrable domain (eTLD+1) | Bundles the public suffix list, so nothing is fetched at startup |
 | idna | Punycode | Follows the current IDNA rules; Python's built-in codec implements the older 2003 rules |
 | click | Every command's options and help text | Commands document themselves; it's small and pure Python, so the Squid helper can load it quickly |
-| Standard library | The Squid helper's HTTP client (asyncio streams), cache (`OrderedDict`), cache file (`sqlite3`), config (`tomllib`), logs (`json`) | No further dependencies |
+| structlog | JSON logs from the engine and the helper, standard `logging` records included | Request IDs bound once per request with context variables. Pure Python with no dependencies; it adds about 10 ms to helper startup |
+| Standard library | The Squid helper's HTTP client (asyncio streams), cache (`OrderedDict`), cache file (`sqlite3`), config (`tomllib`), decision log (`json`) | No further dependencies |
 
 Starlette with uvicorn and httpx would also work, but that's three packages and more memory for the same job.
 
-**Memory.** These are estimates I couldn't confirm against a published Pi measurement: about 30 to 50 MB for the engine, roughly twice what Go would use, and less for each helper process, which loads only the standard library and click. With two helpers that's under 100 MB, which a 1 GB Pi handles beside Squid. The test plan measures the real figure, and the helper can drop to one process (`children-max=1`) if memory is tight.
+**Memory.** These are estimates I couldn't confirm against a published Pi measurement: about 30 to 50 MB for the engine, roughly twice what Go would use, and less for each helper process, which loads only the standard library, click and structlog. With two helpers that's under 100 MB, which a 1 GB Pi handles beside Squid. The test plan measures the real figure, and the helper can drop to one process (`children-max=1`) if memory is tight.
 
 **Latency.** A cache hit through the localhost hop takes a few milliseconds in Python rather than well under one, which is invisible next to page loads; Squid's own cache answers repeat visits without asking at all. The 800 ms Jev budget and the helper's 1.5 second deadline stay the same. A Python helper takes a moment to start, which is why it imports so little, and Squid restarts helpers at each daily list reload, so a handful of lookups wait that long once a day.
 
@@ -349,9 +356,14 @@ The engine listens on 127.0.0.1:8080 for `/v1/*` and on the Pi's LAN address onl
   "source": "jev",
   "reason": "Ad tracker",
   "tag": "jev:block:0.93",
-  "ttl_seconds": 604800
+  "ttl_seconds": 604800,
+  "rule": "category",
+  "cached": false,
+  "req_id": "3f9a0c1e7b2d4a65"
 }
 ```
+
+Every API request has a request ID: the caller's `X-Request-ID` if it is 1 to 64 characters of `A-Z a-z 0-9 . _ -`, otherwise a new one, so a bad header can't reach the logs. The engine returns it as `X-Request-ID`, adds `req_id` to the `/v1/decide` JSON, and binds it to every log line written while the request runs. A Jev call carries the ID of the request that started it, even when its answer arrives after that request has failed open. The engine writes one JSON line per decision to stderr (the systemd journal): `req_id`, `domain`, `verdict`, `source`, `tag`, `cached`, `rule`, `status` and `latency_ms`, at warning level when it failed open.
 
 ### Cache and TTLs
 
@@ -562,8 +574,8 @@ The repo is a uv workspace: each folder under `src/` is its own Python project, 
 | Folder | Project and command | What it is | Depends on |
 |---|---|---|---|
 | `src/common` | `sentrypi-common` (no command) | The config file and host name cleaning | idna, publicsuffixlist |
-| `src/decision-engine` | `sentrypi-decision-engine` | The decision engine: domain in, verdict out | sentrypi-common, aiohttp, click, dnspython, typesafe-sdk |
-| `src/enforcers/squid` | `sentrypi-squid-enforcer` | The Squid external ACL helper | click |
+| `src/decision-engine` | `sentrypi-decision-engine` | The decision engine: domain in, verdict out | sentrypi-common, aiohttp, click, dnspython, structlog, typesafe-sdk |
+| `src/enforcers/squid` | `sentrypi-squid-enforcer` | The Squid external ACL helper | click, structlog |
 | `src/jobs/hagezi-normal-updater` | `sentrypi-hagezi-normal-updater` | The daily list builder for Squid | sentrypi-common, click |
 
 The decision engine and the enforcers never import each other; they meet only over the HTTP API, so a new enforcer (DNS, WireGuard) is a new folder under `src/enforcers/` that leaves the engine untouched. Projects import shared code only as the installed `sentrypi-common` package they declare, never by file path. A new scheduled job gets its own folder under `src/jobs/`.
@@ -631,11 +643,13 @@ Upgrading is `uv sync --frozen --all-packages` against a new `uv.lock`, then `sy
 
 ### What to log
 
-Three logs, all kept on the Pi only.
+Five logs, all kept on the Pi only. A request ID ties the first four together: the last field of an access.log line is the `req_id` on the helper's, the engine's and the decision log's lines for the same lookup, so any request can be followed from Squid to the decision (and the Jev call) that allowed or blocked it.
 
-- **Squid's access log:** one line per request, with the decision tag. This gives volume per domain and per device.
+- **Squid's access log:** one line per request, with the decision tag and the request ID. This gives volume per domain and per device.
+- **Helper log** (Squid's `cache.log`): one JSON line per lookup, with the verdict, tag, latency and any fail-open reason.
+- **Engine log** (the systemd journal, `journalctl -u sentrypi-decision-engine`): one JSON line per decision, with the verdict, source, tag, whether it was cached and the latency, plus startup, cache saves and Jev failures. Every line has an ISO 8601 UTC timestamp, level and logger name. Neither log holds URLs, paths, device addresses or keys: the helper and the engine only see domains.
 - **Bare-IP log** (`/var/log/squid/bare-ip/bare-ip.log`): one line per visit by a bare IP address that isn't on the IP allow list, kept eight weeks, to build that list (see "Visits by bare IP address").
-- **Decision log** (`/var/log/sentrypi/decisions.jsonl`): one line per decision actually made, not per request. Each line holds the time, host, the facts sent to Jev, the full probabilities Jev returned, the model version, latency, tokens, the verdict, which rule fired and the policy version.
+- **Decision log** (`/var/log/sentrypi/decisions.jsonl`): one line per decision actually made, not per request. Each line holds the time, the request ID of the request that asked, host, the facts sent to Jev, the full probabilities Jev returned, the model version, latency, tokens, the verdict, which rule fired and the policy version.
 
 The decision log is the training set and the blog's data: it shows how often Jev was used, how sure it was, how fast it answered and where it disagreed with you once you start overriding it. The list builder logs every change to your allow and block files, and each one is a label against Jev's earlier answer for that domain. Keep 30 days with logrotate, and write logs to a USB drive if the SD card is the only disk.
 
@@ -649,7 +663,7 @@ The test plan proves three things in order: Squid's rules work, the AI decision 
 sudo squid -k parse                       # config syntax
 printf '0 example.com\n1 known-bad.example\n' | \
   /opt/sentrypi/.venv/bin/sentrypi-squid-enforcer --service http://127.0.0.1:8080
-# expect: "0 ERR log=..." and "1 OK log=..." in either order
+# expect: "0 ERR log=... req_id=..." and "1 OK log=... req_id=..." in either order
 ```
 
 **2. Squid rules with curl from a laptop on the LAN**
@@ -708,7 +722,7 @@ Most of the plan above also runs on every pull request, in the `e2e-tests` job, 
 - **Jev** is `e2e/fake_jev.py`, a small server that answers TypeSafe's `POST /v1/systemone` like OpenRouter, chosen by the host's first label (`ads.*` blocked, `cdn.*` infrastructure, `slow.*` answers after 1.5 s, `hang.*` never in time, `error.*` fails). The engine reaches it through an ordinary `[jev.fake]` provider table, so no code knows it's a test. It also saves every request it gets, so the test can check what Jev was sent.
 - **Lists** are built by the real `sentrypi-hagezi-normal-updater --offline` from small allow, block and feed files, and one test edits `allow.txt` and runs it again, so `squid -k parse` and `squid -k reconfigure` run for real.
 
-It checks: refusing clients outside the LAN, CONNECT to ports other than 443 and private addresses; allowed sites over HTTP and CONNECT; the allow list beating the blocklist and Jev, subdomain matches, overlap removal, and that listed domains reach neither the helper nor Jev; visits by bare IP address in log-only mode (let through and logged with device, address and port, and summed up by the report script), in blocking mode (the IP block page over HTTP, 307 over CONNECT, a host name at the same address unaffected) and on the IP allow list (let through without the helper or a log line); Jev's blocks and allows reaching Squid with their log tags and the block page reasons; plain-HTTP URLs with a path or a query string being blocked by the lists and Jev like the bare host, with only the host name reaching the helper and Jev and the query string appearing nowhere but at the website; the engine's cache; failing open on a slow Jev, a silent Jev and a stopped engine; the late answer reaching the cache; and the circuit breaker opening after five errors. It doesn't cover HTTPS to real sites, the queue overflow check, Chrome, memory, or anything specific to the Pi.
+It checks: refusing clients outside the LAN, CONNECT to ports other than 443 and private addresses; allowed sites over HTTP and CONNECT; the allow list beating the blocklist and Jev, subdomain matches, overlap removal, and that listed domains reach neither the helper nor Jev; visits by bare IP address in log-only mode (let through and logged with device, address and port, and summed up by the report script), in blocking mode (the IP block page over HTTP, 307 over CONNECT, a host name at the same address unaffected) and on the IP allow list (let through without the helper or a log line); Jev's blocks and allows reaching Squid with their log tags and the block page reasons; the request ID in Squid's log matching the helper's, the engine's and the decision log's lines, staying the same on visits answered from Squid's cache, and appearing on fail-open replies; plain-HTTP URLs with a path or a query string being blocked by the lists and Jev like the bare host, with only the host name reaching the helper and Jev and the query string appearing nowhere but at the website; the engine's cache; failing open on a slow Jev, a silent Jev and a stopped engine; the late answer reaching the cache; and the circuit breaker opening after five errors. It doesn't cover HTTPS to real sites, the queue overflow check, Chrome, memory, or anything specific to the Pi.
 
 Two things it found about the deployed config:
 

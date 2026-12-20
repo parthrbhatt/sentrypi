@@ -232,12 +232,14 @@ Details are in [Visits by bare IP address](docs/design.md#visits-by-bare-ip-addr
 
 | Log | What it holds |
 |---|---|
-| `/var/log/squid/access.log` | One line per request, including the decision tag |
+| `/var/log/squid/access.log` | One line per request, ending with the decision tag and the request ID (`-` when Squid's lists decided) |
+| `/var/log/squid/cache.log` | Squid's own log, and the helper's JSON lines: one per lookup, with the request ID |
+| `journalctl -u sentrypi-decision-engine` | The engine's JSON lines: one per decision, with the request ID |
 | `/var/log/squid/bare-ip/bare-ip.log` | Bare-IP visits that are not on the IP allow list, kept eight weeks |
-| `/var/log/sentrypi/decisions.jsonl` | One line per Decision Model answer: facts, probabilities, model, latency, verdict, rule and policy version |
+| `/var/log/sentrypi/decisions.jsonl` | One line per Decision Model answer: request ID, facts, probabilities, model, latency, verdict, rule and policy version |
 | `/var/log/sentrypi/list-changes.jsonl` | Edits the builder saw in your allow, block and IP allow files |
 
-What each decision field is for is in [What to log](docs/design.md#what-to-log). `GET /healthz` on the Pi reports whether the engine is up and whether the circuit breaker is open. `GET /metrics` reports decision counts, cache hits, Decision Model latency and the fail-open count.
+To trace one request, take the last field of its access.log line and search for it: `sudo grep 3f9a0c1e7b2d4a65 /var/log/squid/cache.log /var/log/sentrypi/decisions.jsonl` and `journalctl -u sentrypi-decision-engine | grep 3f9a0c1e7b2d4a65`. What each decision field is for is in [What to log](docs/design.md#what-to-log). `GET /healthz` on the Pi reports whether the engine is up and whether the circuit breaker is open. `GET /metrics` reports decision counts, cache hits, Decision Model latency and the fail-open count.
 
 To drop a cached decision for a domain and its subdomains, so the model is asked again:
 
@@ -282,7 +284,7 @@ printf '0 example.com\n1 known-bad.example\n' | \
   /opt/sentrypi/.venv/bin/sentrypi-squid-enforcer --service http://127.0.0.1:8080
 ```
 
-Expect `0 ERR log=...` and `1 OK log=...`, in either order. `known-bad.example` gets `OK` when the Decision Model blocks it. With no key, both come back `ERR log=failopen:...`.
+Expect `0 ERR log=... req_id=...` and `1 OK log=... req_id=...`, in either order, and one JSON line per lookup on stderr. `known-bad.example` gets `OK` when the Decision Model blocks it. With no key, both come back `ERR log=failopen:...`.
 
 ### 2. Squid rules with curl from a laptop on the LAN
 
@@ -295,7 +297,7 @@ Expect `0 ERR log=...` and `1 OK log=...`, in either order. `known-bad.example` 
 | `curl -x http://sentrypi.local:3128 -sI https://<a domain on your block list>` | curl reports the CONNECT tunnel failed: Squid answers 307, because `deny_info` turns the denial into a redirect |
 | `curl -x http://sentrypi.local:3128 -sI http://<a domain on your block list>` | 302 to `http://192.168.4.2:8080/blocked/list?d=...` (the Pi's reserved address, from squid.conf) |
 
-After each, `sudo tail /var/log/squid/access.log` should show the domain and the tag. For the CONNECT lines, the logged domain is the bare host, with no `:443`.
+After each, `sudo tail /var/log/squid/access.log` should show the domain, the tag and the request ID. For the CONNECT lines, the logged domain is the bare host, with no `:443`.
 
 ### 3. Blocklists
 

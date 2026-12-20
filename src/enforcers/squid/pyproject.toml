@@ -5,6 +5,7 @@ description = "Squid external ACL helper that asks SentryPi's decision engine ab
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "click>=8.2",
+    "structlog>=25.4",
 ]
 
 [project.scripts]
