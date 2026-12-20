@@ -5,8 +5,12 @@ service and always answers within the deadline, with OK (block) or ERR (allow). 
 answers BH, holds no policy and no cache, and needs no secrets.
 
     Squid -> helper:  <channel> <url-escaped domain>
-    helper -> Squid:  <channel> OK log=jev:block:0.93 message=Ad%20tracker
-                      <channel> ERR log=failopen:refused
+    helper -> Squid:  <channel> OK log=jev:block:0.93 message=Ad%20tracker req_id=3f9a0c1e7b2d4a65
+                      <channel> ERR log=failopen:refused req_id=0d4c8e2f9a1b3c57
+
+Each lookup gets a request ID, sent to the engine as X-Request-ID and handed back to Squid
+as req_id= so access.log, the helper's log line and the engine's agree. It never goes into
+Squid's lookup input, which would defeat Squid's cache. Logs are JSON on stderr only.
 
 Keep the imports light: Squid restarts helpers on every reload. That's why it speaks the
 little HTTP it needs over asyncio streams instead of importing an HTTP library.
@@ -14,9 +18,15 @@ little HTTP it needs over asyncio streams instead of importing an HTTP library.
 
 import asyncio
 import json
+import secrets
 import sys
+import time
 import urllib.parse
 from collections.abc import Callable
+
+import structlog
+
+log = structlog.get_logger("sentrypi_squid_enforcer")
 
 _TAG_SAFE = ":._-"
 
@@ -25,20 +35,35 @@ def _q(value: str, safe: str = "") -> str:
     return urllib.parse.quote(value, safe=safe)
 
 
-def format_reply(chan: str | None, decision: dict) -> str:
+def new_req_id() -> str:
+    return secrets.token_hex(8)
+
+
+def format_reply(chan: str | None, decision: dict, req_id: str) -> str:
     prefix = f"{chan} " if chan is not None else ""
     tag = _q(str(decision["tag"]), _TAG_SAFE)
     if decision["verdict"] == "block":
-        return f"{prefix}OK log={tag} message={_q(str(decision.get('reason', '')))}"
-    return f"{prefix}ERR log={tag}"
+        return f"{prefix}OK log={tag} message={_q(str(decision.get('reason', '')))} req_id={req_id}"
+    return f"{prefix}ERR log={tag} req_id={req_id}"
 
 
-def failopen_reply(chan: str | None, reason: str) -> str:
+def failopen_reply(chan: str | None, reason: str, req_id: str) -> str:
     prefix = f"{chan} " if chan is not None else ""
-    return f"{prefix}ERR log=failopen:{_q(reason, _TAG_SAFE)}"
+    return f"{prefix}ERR log=failopen:{_q(reason, _TAG_SAFE)} req_id={req_id}"
+
+
+class _HTTPStatus(Exception):
+    def __init__(self, status: int) -> None:
+        self.status = status
+
+
+def _ms(start: float) -> float:
+    return round((time.monotonic() - start) * 1000, 1)
 
 
 def _reason(e: BaseException) -> str:
+    if isinstance(e, _HTTPStatus):
+        return f"http{e.status}"
     if isinstance(e, TimeoutError):
         return "timeout"
     if isinstance(e, ConnectionRefusedError):
@@ -57,12 +82,12 @@ async def _read_chunked(reader: asyncio.StreamReader) -> bytes:
     return body
 
 
-async def http_get(host: str, port: int, target: str, host_header: str) -> tuple[int, bytes]:
+async def http_get(host: str, port: int, target: str, host_header: str, req_id: str) -> tuple[int, bytes]:
     """One HTTP/1.1 GET on a fresh connection. Returns the status and the body."""
     reader, writer = await asyncio.open_connection(host, port)
     try:
         writer.write(
-            f"GET {target} HTTP/1.1\r\nHost: {host_header}\r\n"
+            f"GET {target} HTTP/1.1\r\nHost: {host_header}\r\nX-Request-ID: {req_id}\r\n"
             "Accept: application/json\r\nConnection: close\r\n\r\n".encode("ascii")
         )
         await writer.drain()
@@ -120,20 +145,29 @@ class Helper:
         if self.test_delay:
             # Outside the deadline on purpose: the queue overflow test needs a really slow helper.
             await asyncio.sleep(self.test_delay)
+        req_id = new_req_id()
+        lookup = log.bind(req_id=req_id, domain=domain)
         if not domain:
-            self.write(failopen_reply(chan, "badline"))
+            self.write(failopen_reply(chan, "badline", req_id))
+            lookup.warning("failopen", reason="badline")
             return
         target = f"{self.path}?domain={_q(domain)}"
+        start = time.monotonic()
+        status = None
         try:
             async with asyncio.timeout(self.timeout):
-                status, body = await http_get(self.host, self.port, target, self.host_header)
+                status, body = await http_get(self.host, self.port, target, self.host_header, req_id)
             if status != 200:
-                reply = failopen_reply(chan, f"http{status}")
-            else:
-                reply = format_reply(chan, json.loads(body))
+                raise _HTTPStatus(status)
+            d = json.loads(body)
+            reply = format_reply(chan, d, req_id)
         except Exception as e:
-            reply = failopen_reply(chan, _reason(e))
+            self.write(failopen_reply(chan, _reason(e), req_id))
+            lookup.warning("failopen", reason=_reason(e), status=status, latency_ms=_ms(start))
+            return
         self.write(reply)
+        lookup.debug("lookup", verdict=d["verdict"], tag=d["tag"], source=d.get("source"),
+                    cached=d.get("cached"), status=status, latency_ms=_ms(start))
 
     async def run(self, reader: asyncio.StreamReader) -> None:
         tasks: set[asyncio.Task] = set()

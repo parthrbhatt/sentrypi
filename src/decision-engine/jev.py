@@ -9,7 +9,6 @@ paths or device addresses.
 """
 
 import asyncio
-import logging
 import os
 from collections.abc import Mapping
 from typing import Any, Protocol
@@ -17,12 +16,13 @@ from typing import Any, Protocol
 import dns.asyncresolver
 import dns.exception
 import dns.resolver
+import structlog
 
 from sentrypi_common.config import FactsConfig, JevConfig
 from sentrypi_common.normalise import Host
 from sentrypi_decision_engine.policy import JevAnswer
 
-log = logging.getLogger(__name__)
+log = structlog.get_logger(__name__)
 
 QUESTIONS: dict[str, dict[str, Any]] = {
     "category": {
@@ -158,9 +158,7 @@ def make_jev(cfg: JevConfig, env: Mapping[str, str] = os.environ) -> TypeSafeJev
     """The configured provider's client, or None when its API key isn't set."""
     key = env.get(cfg.active.key_env, "").strip()
     if not key:
-        log.error(
-            "%s is not set, so every new domain fails open. Put the key in /etc/sentrypi/secrets.env.",
-            cfg.active.key_env,
-        )
+        log.error("jev key not set: every new domain fails open", key_env=cfg.active.key_env,
+                  hint="put the key in /etc/sentrypi/secrets.env")
         return None
     return TypeSafeJev(cfg, key)

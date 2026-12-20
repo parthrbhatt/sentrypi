@@ -9,6 +9,7 @@ dependencies = [
     "click>=8.2",
     "dnspython>=2.7",
     "typesafe-sdk>=0.7.6",
+    "structlog>=25.4",
 ]
 
 [project.scripts]

@@ -1,6 +1,8 @@
 """The decision engine's HTTP API: `sentrypi-decision-engine serve`.
 
 Listens on 127.0.0.1:8080 for the API, and on the Pi's LAN address for the block page only.
+Every API request has a request ID: the caller's X-Request-ID if it is sane, else a new one.
+It is returned as X-Request-ID, bound to every log line and, for /v1/decide, put in the JSON.
 
     GET  /v1/decide?domain=…   the decision as JSON (the helper calls this)
     POST /v1/forget?domain=…   drop the cached decision for a domain and its subdomains
@@ -13,9 +15,12 @@ Listens on 127.0.0.1:8080 for the API, and on the Pi's LAN address for the block
 
 import asyncio
 import contextlib
-import logging
+import re
+import secrets
 import signal
+import time
 
+import structlog
 from aiohttp import web
 
 from sentrypi_decision_engine import blockpage
@@ -23,20 +28,43 @@ from sentrypi_common.config import Config
 from sentrypi_decision_engine.decider import Decider
 from sentrypi_common.normalise import normalise
 
-log = logging.getLogger(__name__)
+log = structlog.get_logger(__name__)
 
 DECIDER = web.AppKey("decider", Decider)
 CONFIG = web.AppKey("config", Config)
+REQ_ID = web.RequestKey("req_id", str)
+_SANE_REQ_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def request_id(header: str | None) -> str:
+    if header is not None and _SANE_REQ_ID.fullmatch(header):
+        return header
+    return secrets.token_hex(8)
+
+
+@web.middleware
+async def with_request_id(request: web.Request, handler) -> web.StreamResponse:
+    req_id = request_id(request.headers.get("X-Request-ID"))
+    request[REQ_ID] = req_id
+    with structlog.contextvars.bound_contextvars(req_id=req_id):
+        response = await handler(request)
+    response.headers["X-Request-ID"] = req_id
+    return response
 
 
 async def decide(request: web.Request) -> web.Response:
     domain = request.query.get("domain")
     if domain is None:
+        log.warning("decide", status=400, error="domain is required")
         return web.json_response({"error": "domain is required"}, status=400)
     decider = request.app[DECIDER]
-    d, cached = await decider.decide(domain)
+    start = time.monotonic()
+    d, cached = await decider.decide(domain, req_id=request[REQ_ID])
     decider.metrics.decided(d.source, d.verdict, cached, d.tag)
-    return web.json_response(d.as_json(cached))
+    event = log.warning if d.is_failopen else log.info
+    event("decide", domain=d.domain, verdict=d.verdict, source=d.source, tag=d.tag, cached=cached,
+          rule=d.rule, status=200, latency_ms=round((time.monotonic() - start) * 1000, 1))
+    return web.json_response(d.as_json(cached) | {"req_id": request[REQ_ID]})
 
 
 async def forget(request: web.Request) -> web.Response:
@@ -92,7 +120,7 @@ def _add_block_routes(app: web.Application) -> None:
 
 
 def api_app(cfg: Config, decider: Decider) -> web.Application:
-    app = web.Application()
+    app = web.Application(middlewares=[with_request_id])
     app[CONFIG] = cfg
     app[DECIDER] = decider
     app.router.add_get("/v1/decide", decide)
@@ -128,17 +156,17 @@ def _save(cfg: Config, decider: Decider) -> None:
         return
     try:
         n = decider.cache.save(cfg.cache.path)
-        log.info("saved %d cached decisions", n)
+        log.info("cache saved", entries=n, path=cfg.cache.path)
     except Exception as e:
-        log.warning("can't save the cache to %s: %s", cfg.cache.path, e)
+        log.warning("cache save failed", path=cfg.cache.path, error=f"{type(e).__name__}: {e}")
 
 
 async def run(cfg: Config, decider: Decider) -> None:
     if cfg.cache.path:
         try:
-            log.info("loaded %d cached decisions", decider.cache.load(cfg.cache.path))
+            log.info("cache loaded", entries=decider.cache.load(cfg.cache.path), path=cfg.cache.path)
         except Exception as e:
-            log.warning("can't load the cache from %s: %s", cfg.cache.path, e)
+            log.warning("cache load failed", path=cfg.cache.path, error=f"{type(e).__name__}: {e}")
 
     runners = []
     host, port = _split(cfg.listen.api)
@@ -146,14 +174,14 @@ async def run(cfg: Config, decider: Decider) -> None:
     await api.setup()
     await web.TCPSite(api, host, port).start()
     runners.append(api)
-    log.info("API on %s:%d", host, port)
+    log.info("listening", app="api", host=host, port=port)
     if cfg.listen.block_page:
         host, port = _split(cfg.listen.block_page)
         page = web.AppRunner(page_app(cfg, decider), access_log=None)
         await page.setup()
         await web.TCPSite(page, host, port).start()
         runners.append(page)
-        log.info("block page on %s:%d", host, port)
+        log.info("listening", app="block_page", host=host, port=port)
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -175,5 +203,6 @@ def main(cfg: Config) -> None:
     from sentrypi_decision_engine.jev import make_jev
 
     decider = Decider(cfg, make_jev(cfg.jev))
-    log.info("Jev provider: %s (%s)", cfg.jev.provider, cfg.jev.active.model or "SDK default model")
+    log.info("jev provider", provider=cfg.jev.provider, model=cfg.jev.active.model or "SDK default",
+             policy_version=cfg.policy.version)
     asyncio.run(run(cfg, decider))

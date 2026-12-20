@@ -2,13 +2,15 @@
 
 A new domain waits up to the budget (0.8 s) for Jev, then fails open. The Jev call keeps
 going for up to its own timeout (3 s), so a late answer still reaches the cache for the
-next visit. Concurrent requests for the same domain share one Jev call.
+next visit. Concurrent requests for the same domain share one Jev call, which carries the
+request ID of the request that started it, even when it finishes after that request.
 """
 
 import asyncio
-import logging
 import time
 from typing import Any
+
+import structlog
 
 from sentrypi_decision_engine.breaker import Breaker
 from sentrypi_decision_engine.cache import DecisionCache
@@ -20,7 +22,7 @@ from sentrypi_decision_engine.metrics import Metrics
 from sentrypi_common.normalise import Host, normalise
 from sentrypi_decision_engine.policy import Policy
 
-log = logging.getLogger(__name__)
+log = structlog.get_logger(__name__)
 
 
 def _consume(task: asyncio.Task) -> None:
@@ -57,7 +59,7 @@ class Decider:
             self.cache.put_failopen(name, d)
         return d
 
-    async def decide(self, raw: str) -> tuple[Decision, bool]:
+    async def decide(self, raw: str, req_id: str | None = None) -> tuple[Decision, bool]:
         """Returns the decision and whether it came from the cache."""
         try:
             host = normalise(raw)
@@ -77,7 +79,7 @@ class Decider:
             return self._failopen(name, "breaker", cache=False), False
         task = self.inflight.get(name)
         if task is None:
-            task = asyncio.create_task(self._ask_and_store(host), name=f"jev:{name}")
+            task = asyncio.create_task(self._ask_and_store(host, req_id), name=f"jev:{name}")
             self.inflight[name] = task
             task.add_done_callback(lambda t, n=name: self.inflight.pop(n, None))
             task.add_done_callback(_consume)
@@ -89,8 +91,9 @@ class Decider:
         except Exception as e:
             return self._failopen(name, type(e).__name__), False
 
-    async def _ask_and_store(self, host: Host) -> Decision:
+    async def _ask_and_store(self, host: Host, req_id: str | None) -> Decision:
         assert self.jev is not None
+        structlog.contextvars.bind_contextvars(req_id=req_id)
         start = time.monotonic()
         try:
             async with asyncio.timeout(self.cfg.jev.timeout):
@@ -99,14 +102,15 @@ class Decider:
         except Exception as e:
             self.breaker.fail()
             self.metrics.jev(ok=False)
-            log.warning("Jev failed for %s: %s: %s", host.name, type(e).__name__, e)
+            log.warning("jev failed", domain=host.name, error=f"{type(e).__name__}: {e}",
+                        latency_ms=round((time.monotonic() - start) * 1000, 1))
             raise
         latency = time.monotonic() - start
         self.breaker.ok()
         self.metrics.jev(ok=True, latency=latency)
         d = self.policy.apply(host.name, answer)
         self.cache.put(host.name, d)
-        self.log.write(facts, answer, d, latency)
+        self.log.write(facts, answer, d, latency, req_id)
         return d
 
     async def aclose(self) -> None:

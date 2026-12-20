@@ -30,6 +30,15 @@ def test_squid_conf_uses_the_built_lists_and_the_helper():
     assert "/opt/sentrypi/.venv/bin/sentrypi-squid-enforcer --service http://127.0.0.1:8080" in conf
 
 
+def test_access_log_ends_with_the_helpers_request_id():
+    conf = (DEPLOY / "squid" / "squid.conf").read_text()
+    (gw,) = [line for line in conf.splitlines() if line.startswith("logformat gw ")]
+    fields = gw.split()[2:]
+    assert fields[6:] == ["%>rd", "%ea", "%note{req_id}"]
+    (acl,) = [line for line in conf.split("\n\n") if line.startswith("# ---- AI decision")]
+    assert "req_id" not in acl and "%note" not in acl
+
+
 def test_no_end_of_line_comments_in_squid_or_systemd_files():
     files = [DEPLOY / "squid" / "squid.conf", *(DEPLOY / "systemd").iterdir()]
     for path in files:
