@@ -234,9 +234,9 @@ Details are in [Visits by bare IP address](docs/design.md#visits-by-bare-ip-addr
 |---|---|
 | `/var/log/squid/access.log` | One line per request, ending with the decision tag and the request ID (`-` when Squid's lists decided) |
 | `/var/log/squid/cache.log` | Squid's own log, and the helper's JSON lines: fail-opens and warnings, each with the request ID. Successful lookups are logged only with `--log-level debug` |
-| `journalctl -u sentrypi-decision-engine` | The engine's JSON lines: one per decision, with the request ID |
+| `journalctl -u sentrypi-decision-engine` | The engine's JSON lines: one per decision, and one per Decision Model answer with its latency, verdict, tokens and cost, all with the request ID |
 | `/var/log/squid/bare-ip/bare-ip.log` | Bare-IP visits that are not on the IP allow list, kept eight weeks |
-| `/var/log/sentrypi/decisions.jsonl` | One line per Decision Model answer: request ID, facts, probabilities, model, latency, verdict, rule and policy version |
+| `/var/log/sentrypi/decisions.jsonl` | One line per Decision Model answer: request ID, facts, probabilities, model, latency, tokens, cost, whether it was late, verdict, rule and policy version |
 | `/var/log/sentrypi/list-changes.jsonl` | Edits the builder saw in your allow, block and IP allow files |
 
 To trace one request, take the last field of its access.log line and search for it: `sudo grep 3f9a0c1e7b2d4a65 /var/log/squid/cache.log /var/log/sentrypi/decisions.jsonl` and `journalctl -u sentrypi-decision-engine | grep 3f9a0c1e7b2d4a65`. What each decision field is for is in [What to log](docs/design.md#what-to-log). `GET /healthz` on the Pi reports whether the engine is up and whether the circuit breaker is open. `GET /metrics` reports decision counts, cache hits, Decision Model latency and the fail-open count.

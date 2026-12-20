@@ -56,14 +56,14 @@ async def test_decide_replaces_an_unsafe_request_id(aiohttp_client, tmp_path, js
     r = await client.get("/v1/decide", params={"domain": "ok.example.com"}, headers={"X-Request-ID": bad})
     req_id = (await r.json())["req_id"]
     assert re.fullmatch(r"[0-9a-f]{16}", req_id) and r.headers["X-Request-ID"] == req_id
-    assert [e["req_id"] for e in json_logs()] == [req_id]
+    assert {e["req_id"] for e in json_logs()} == {req_id}
 
 
 async def test_decide_logs_one_json_event_with_the_request_id(aiohttp_client, tmp_path, json_logs):
     client, _ = await client_for(aiohttp_client, tmp_path)
     await client.get("/v1/decide", params={"domain": "ads.example.com"}, headers={"X-Request-ID": "r1"})
     await client.get("/v1/decide", params={"domain": "ads.example.com"}, headers={"X-Request-ID": "r2"})
-    first, second = json_logs()
+    first, second = [e for e in json_logs() if e["event"] == "decide"]
     assert first["event"] == "decide" and first["level"] == "info"
     assert first["logger"] == "sentrypi_decision_engine.service"
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z", first["timestamp"])
@@ -98,7 +98,7 @@ async def test_a_late_jev_answer_keeps_the_request_id_that_asked(aiohttp_client,
     await asyncio.sleep(0.4)
     (line,) = [json.loads(x) for x in (tmp_path / "decisions.jsonl").read_text().splitlines()]
     assert line["req_id"] == "late-1" and line["verdict"] == "block"
-    first, second = json_logs()
+    first, second = [e for e in json_logs() if e["event"] == "decide"]
     assert (first["req_id"], first["level"], first["tag"]) == ("late-1", "warning", "failopen:timeout")
     assert second["req_id"] == "other"
 
