@@ -56,7 +56,7 @@ jobs:
       - name: Install the workspace
         run: uv sync --locked
 
-      # Real Squid, helper, decision engine and list builder; a fake Jev, so no key and no cost.
+      # Real Squid, helper, decision engine and list builder; a mock Jev, so no key and no cost.
       - name: Run the end-to-end test
         run: e2e/run.sh
         env:

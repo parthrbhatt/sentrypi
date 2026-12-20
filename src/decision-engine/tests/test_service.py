@@ -6,7 +6,7 @@ import re
 
 import pytest
 import structlog
-from engine_fakes import ADS, FakeJev, test_config as make_config
+from engine_mocks import ADS, MockJev, test_config as make_config
 
 from sentrypi_decision_engine import logs
 from sentrypi_decision_engine.decider import Decider
@@ -27,7 +27,7 @@ def json_logs():
 
 async def client_for(aiohttp_client, tmp_path, jev=None, page=False):
     cfg = make_config(tmp_path)
-    decider = Decider(cfg, jev if jev is not None else FakeJev({"ads.example.com": ADS}))
+    decider = Decider(cfg, jev if jev is not None else MockJev({"ads.example.com": ADS}))
     app = page_app(cfg, decider) if page else api_app(cfg, decider)
     return await aiohttp_client(app), decider
 
@@ -76,7 +76,7 @@ async def test_decide_logs_one_json_event_with_the_request_id(aiohttp_client, tm
 
 
 async def test_concurrent_requests_keep_their_own_request_ids(aiohttp_client, tmp_path, json_logs):
-    client, _ = await client_for(aiohttp_client, tmp_path, jev=FakeJev({"ads.example.com": ADS}, delay=0.05))
+    client, _ = await client_for(aiohttp_client, tmp_path, jev=MockJev({"ads.example.com": ADS}, delay=0.05))
     domains = [f"site{i}.example.com" for i in range(8)] + ["ads.example.com"]
 
     async def get(i, domain):
@@ -91,7 +91,7 @@ async def test_concurrent_requests_keep_their_own_request_ids(aiohttp_client, tm
 
 
 async def test_a_late_jev_answer_keeps_the_request_id_that_asked(aiohttp_client, tmp_path, json_logs):
-    client, _ = await client_for(aiohttp_client, tmp_path, jev=FakeJev({"ads.example.com": ADS}, delay=0.3))
+    client, _ = await client_for(aiohttp_client, tmp_path, jev=MockJev({"ads.example.com": ADS}, delay=0.3))
     r = await client.get("/v1/decide", params={"domain": "ads.example.com"}, headers={"X-Request-ID": "late-1"})
     assert (await r.json())["tag"] == "failopen:timeout"
     await client.get("/v1/decide", params={"domain": "ads.example.com"}, headers={"X-Request-ID": "other"})
@@ -104,7 +104,7 @@ async def test_a_late_jev_answer_keeps_the_request_id_that_asked(aiohttp_client,
 
 
 async def test_jev_failures_are_logged_with_the_request_id(aiohttp_client, tmp_path, json_logs):
-    client, _ = await client_for(aiohttp_client, tmp_path, jev=FakeJev(error=RuntimeError("boom")))
+    client, _ = await client_for(aiohttp_client, tmp_path, jev=MockJev(error=RuntimeError("boom")))
     await client.get("/v1/decide", params={"domain": "x.example.com"}, headers={"X-Request-ID": "e1"})
     failed, decided = json_logs()
     assert failed["event"] == "jev failed" and failed["req_id"] == "e1" and failed["error"] == "RuntimeError: boom"

@@ -56,7 +56,7 @@ deploy/                           squid.conf, systemd units, config and secrets 
 tests/                            repo-wide checks: layout rules, deploy files
 e2e/                              end-to-end test through real Squid (not part of pytest)
   setup.sh, run.sh                one-time machine setup (as root), then the test itself
-  fake_jev.py, origin.py          a fake Jev and fake websites, so it needs no internet or key
+  mock_jev.py, origin.py          a mock Jev and mock websites, so it needs no internet or key
 ```
 
 Each project keeps its tests in its own `tests/` folder. Tests run on any laptop or CI, with no Pi, no network and no API key.
@@ -84,7 +84,7 @@ uv run sentrypi-hagezi-normal-updater --help
 
 The pytest tests must not need a Raspberry Pi, Squid, internet access or a real API key. Jev is always mocked in tests. If a test needs the network, it's the wrong test.
 
-The end-to-end test in `e2e/` is the one place real Squid runs. It still needs no internet or API key: Jev is `e2e/fake_jev.py` and the websites are `e2e/origin.py`. It changes the machine (it installs Squid and adds addresses to the loopback interface), so run it on a CI runner or your own container, not on a laptop or the Pi:
+The end-to-end test in `e2e/` is the one place real Squid runs. It still needs no internet or API key: Jev is `e2e/mock_jev.py` and the websites are `e2e/origin.py`. It changes the machine (it installs Squid and adds addresses to the loopback interface), so run it on a CI runner or your own container, not on a laptop or the Pi:
 
 ```sh
 sudo e2e/setup.sh       # once per machine: installs Squid, stops the system's Squid, adds test addresses

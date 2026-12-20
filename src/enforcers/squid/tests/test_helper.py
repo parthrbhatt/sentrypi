@@ -41,7 +41,7 @@ def test_request_ids_are_short_url_safe_and_unique():
     assert all(re.fullmatch(r"[0-9a-f]{16}", i) for i in ids)
 
 
-async def fake_service(aiohttp_server, behaviour, seen=None):
+async def mock_service(aiohttp_server, behaviour, seen=None):
     async def decide(request):
         if seen is not None:
             seen[request.query["domain"]] = request.headers.get("X-Request-ID")
@@ -69,7 +69,7 @@ async def test_answers_ok_for_block_and_err_for_allow_out_of_order(aiohttp_serve
         verdict = "block" if domain.startswith("ads.") else "allow"
         return web.json_response({"verdict": verdict, "tag": f"jev:{verdict}:0.90", "reason": "Ad tracker"})
 
-    server = await fake_service(aiohttp_server, behaviour)
+    server = await mock_service(aiohttp_server, behaviour)
     out = await run_helper(str(server.make_url("")), ["1 slow.example", "2 ads.tracker.example", "3 news.example"])
     assert out[-1] == f"1 ERR log=jev:allow:0.90 req_id={RID}"
     assert set(out) == {f"1 ERR log=jev:allow:0.90 req_id={RID}",
@@ -82,7 +82,7 @@ async def test_sends_each_lookup_its_own_request_id_and_hands_it_back(aiohttp_se
         return web.json_response({"verdict": "block" if domain == "b.example" else "allow", "tag": "t", "reason": "r"})
 
     seen: dict[str, str] = {}
-    server = await fake_service(aiohttp_server, behaviour, seen)
+    server = await mock_service(aiohttp_server, behaviour, seen)
     out = await run_helper(str(server.make_url("")), ["1 a.example", "2 b.example"])
     replies = {line.split()[0]: line.rsplit("req_id=", 1)[1] for line in out}
     assert replies == {"1": seen["a.example"], "2": seen["b.example"]}
@@ -103,7 +103,7 @@ async def test_bad_replies_fail_open(aiohttp_server, respond, tag):
         return respond()
 
     seen: dict[str, str] = {}
-    server = await fake_service(aiohttp_server, behaviour, seen)
+    server = await mock_service(aiohttp_server, behaviour, seen)
     out = await run_helper(str(server.make_url("")), ["5 x.example"])
     assert out == [f"5 ERR log={tag} req_id={seen['x.example']}"]
 
@@ -113,7 +113,7 @@ async def test_slow_service_fails_open_within_the_deadline(aiohttp_server, fixed
         await asyncio.sleep(1)
         return web.json_response({"verdict": "block", "tag": "t", "reason": "r"})
 
-    server = await fake_service(aiohttp_server, behaviour)
+    server = await mock_service(aiohttp_server, behaviour)
     out = await run_helper(str(server.make_url("")), ["4 x.example"], timeout=0.2)
     assert out == [f"4 ERR log=failopen:timeout req_id={RID}"]
 
@@ -127,7 +127,7 @@ async def test_test_delay_slows_each_answer(aiohttp_server, fixed_id):
     async def behaviour(domain):
         return web.json_response({"verdict": "allow", "tag": "jev:allow:0.90"})
 
-    server = await fake_service(aiohttp_server, behaviour)
+    server = await mock_service(aiohttp_server, behaviour)
     start = asyncio.get_running_loop().time()
     out = await run_helper(str(server.make_url("")), ["1 a.example"], timeout=0.2, test_delay=0.3)
     assert out == [f"1 ERR log=jev:allow:0.90 req_id={RID}"]
@@ -200,7 +200,7 @@ async def decision_service(aiohttp_server):
         return web.json_response({"verdict": verdict, "source": "jev", "cached": False,
                                   "tag": f"jev:{verdict}:0.95", "reason": "Bad"})
 
-    return await fake_service(aiohttp_server, behaviour)
+    return await mock_service(aiohttp_server, behaviour)
 
 
 def check_protocol(out):

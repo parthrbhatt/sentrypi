@@ -1,13 +1,13 @@
 import asyncio
 import json
 
-from engine_fakes import ADS, FakeJev, test_config as make_config
+from engine_mocks import ADS, MockJev, test_config as make_config
 
 from sentrypi_decision_engine.decider import Decider
 
 
 async def test_new_domain_asks_jev_then_cache_answers(tmp_path):
-    jev = FakeJev({"ads.example.com": ADS})
+    jev = MockJev({"ads.example.com": ADS})
     d = Decider(make_config(tmp_path), jev)
     first, cached = await d.decide("ADS.example.com:443")
     assert (first.verdict, first.source, first.rule, cached) == ("block", "jev", "category", False)
@@ -17,7 +17,7 @@ async def test_new_domain_asks_jev_then_cache_answers(tmp_path):
 
 
 async def test_facts_sent_to_jev_hold_only_the_allowed_fields(tmp_path):
-    jev = FakeJev()
+    jev = MockJev()
     d = Decider(make_config(tmp_path), jev)
     await d.decide("login.paypa1-account.co.uk")
     assert jev.calls[0] == {
@@ -30,7 +30,7 @@ async def test_facts_sent_to_jev_hold_only_the_allowed_fields(tmp_path):
 
 
 async def test_slow_jev_fails_open_and_late_answer_lands_in_cache(tmp_path):
-    jev = FakeJev({"slow.example.com": ADS}, delay=0.35)
+    jev = MockJev({"slow.example.com": ADS}, delay=0.35)
     d = Decider(make_config(tmp_path), jev)
     first, _ = await d.decide("slow.example.com")
     assert (first.verdict, first.tag, first.ttl_seconds) == ("allow", "failopen:timeout", 30)
@@ -40,7 +40,7 @@ async def test_slow_jev_fails_open_and_late_answer_lands_in_cache(tmp_path):
 
 
 async def test_jev_slower_than_its_timeout_counts_as_a_failure(tmp_path):
-    jev = FakeJev(delay=2.0)
+    jev = MockJev(delay=2.0)
     d = Decider(make_config(tmp_path), jev)
     first, _ = await d.decide("hang.example.com")
     assert first.tag == "failopen:timeout"
@@ -49,7 +49,7 @@ async def test_jev_slower_than_its_timeout_counts_as_a_failure(tmp_path):
 
 
 async def test_concurrent_requests_share_one_jev_call(tmp_path):
-    jev = FakeJev(delay=0.05)
+    jev = MockJev(delay=0.05)
     d = Decider(make_config(tmp_path), jev)
     results = await asyncio.gather(*(d.decide("same.example.com") for _ in range(10)))
     assert len(jev.calls) == 1
@@ -57,7 +57,7 @@ async def test_concurrent_requests_share_one_jev_call(tmp_path):
 
 
 async def test_errors_fail_open_and_open_the_breaker(tmp_path):
-    jev = FakeJev(error=RuntimeError("boom"))
+    jev = MockJev(error=RuntimeError("boom"))
     d = Decider(make_config(tmp_path, breaker={"failures": 3}), jev)
     tags = [(await d.decide(f"d{i}.example.com"))[0].tag for i in range(5)]
     assert tags[:3] == ["failopen:RuntimeError"] * 3
@@ -72,7 +72,7 @@ async def test_no_api_key_fails_open(tmp_path):
 
 
 async def test_bad_host_and_ip(tmp_path):
-    d = Decider(make_config(tmp_path), FakeJev())
+    d = Decider(make_config(tmp_path), MockJev())
     bad, _ = await d.decide("-")
     assert bad.tag == "failopen:badhost"
     ip, _ = await d.decide("192.0.2.7:443")
@@ -81,7 +81,7 @@ async def test_bad_host_and_ip(tmp_path):
 
 async def test_decision_log_line(tmp_path):
     cfg = make_config(tmp_path)
-    d = Decider(cfg, FakeJev({"ads.example.com": ADS}))
+    d = Decider(cfg, MockJev({"ads.example.com": ADS}))
     await d.decide("ads.example.com")
     line = json.loads((tmp_path / "decisions.jsonl").read_text())
     assert line["host"] == "ads.example.com"
@@ -92,7 +92,7 @@ async def test_decision_log_line(tmp_path):
 
 
 async def test_aclose_closes_jev(tmp_path):
-    jev = FakeJev()
+    jev = MockJev()
     d = Decider(make_config(tmp_path), jev)
     await d.aclose()
     assert jev.closed
