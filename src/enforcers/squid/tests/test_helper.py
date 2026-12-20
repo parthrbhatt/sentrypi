@@ -180,13 +180,13 @@ def test_help_documents_the_options():
 
     r = CliRunner().invoke(main, ["--help"])
     assert r.exit_code == 0
-    for option in ("--service", "--timeout", "--test-delay"):
+    for option in ("--service", "--timeout", "--log-level", "--test-delay"):
         assert option in r.output
 
 
-async def run_process(service, stdin):
+async def run_process(service, stdin, *args):
     proc = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "sentrypi_squid_enforcer", "--service", service,
+        sys.executable, "-m", "sentrypi_squid_enforcer", "--service", service, *args,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     out, err = await asyncio.wait_for(proc.communicate(stdin), timeout=20)
@@ -194,30 +194,64 @@ async def run_process(service, stdin):
     return out.decode().splitlines(), [json.loads(line) for line in err.decode().splitlines()]
 
 
-async def test_helper_process_speaks_the_squid_protocol(aiohttp_server):
-    """The real `sentrypi-squid-enforcer` process, over stdin and stdout, as Squid runs it."""
-
+async def decision_service(aiohttp_server):
     async def behaviour(domain):
         verdict = "block" if domain == "known-bad.example" else "allow"
         return web.json_response({"verdict": verdict, "source": "jev", "cached": False,
                                   "tag": f"jev:{verdict}:0.95", "reason": "Bad"})
 
-    server = await fake_service(aiohttp_server, behaviour)
-    out, logs = await run_process(str(server.make_url("")), b"0 example.com\n1 known-bad.example\n2\n")
+    return await fake_service(aiohttp_server, behaviour)
+
+
+def check_protocol(out):
     assert sorted(re.sub(r" req_id=\w+$", "", line) for line in out) == [
         "0 ERR log=jev:allow:0.95", "1 OK log=jev:block:0.95 message=Bad", "2 ERR log=failopen:badline"]
     assert all(REPLY.fullmatch(line) for line in out)
+
+
+def reply_ids(out):
+    return {line.split()[0]: line.rsplit("req_id=", 1)[1] for line in out}
+
+
+STDIN = b"0 example.com\n1 known-bad.example\n2\n"
+
+
+async def test_helper_process_speaks_the_squid_protocol_and_logs_only_fail_opens_by_default(aiohttp_server):
+    """The real `sentrypi-squid-enforcer` process, over stdin and stdout, as Squid runs it."""
+    server = await decision_service(aiohttp_server)
+    out, logs = await run_process(str(server.make_url("")), STDIN)
+    check_protocol(out)
+    (entry,) = logs
+    assert entry["event"] == "failopen" and entry["level"] == "warning" and entry["reason"] == "badline"
+    assert entry["req_id"] == reply_ids(out)["2"]
+
+
+@pytest.mark.parametrize("log_level", ["debug", "DEBUG"])
+async def test_helper_process_logs_each_lookup_at_debug(aiohttp_server, log_level):
+    server = await decision_service(aiohttp_server)
+    out, logs = await run_process(str(server.make_url("")), STDIN, "--log-level", log_level)
+    check_protocol(out)
     by_domain = {entry["domain"]: entry for entry in logs}
     assert set(by_domain) == {"example.com", "known-bad.example", ""}
-    assert {line.split()[0]: line.rsplit("req_id=", 1)[1] for line in out} == {
+    assert reply_ids(out) == {
         "0": by_domain["example.com"]["req_id"], "1": by_domain["known-bad.example"]["req_id"],
         "2": by_domain[""]["req_id"]}
     bad = by_domain["known-bad.example"]
-    assert bad["event"] == "lookup" and bad["level"] == "info" and bad["logger"] == "sentrypi_squid_enforcer"
+    assert bad["event"] == "lookup" and bad["level"] == "debug" and bad["logger"] == "sentrypi_squid_enforcer"
     assert bad["verdict"] == "block" and bad["tag"] == "jev:block:0.95" and bad["source"] == "jev"
     assert bad["cached"] is False and bad["status"] == 200 and bad["latency_ms"] >= 0
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z", bad["timestamp"])
-    assert by_domain[""]["event"] == "failopen" and by_domain[""]["reason"] == "badline"
+    assert by_domain["example.com"]["level"] == "debug"
+    assert by_domain[""]["event"] == "failopen" and by_domain[""]["level"] == "warning"
+
+
+def test_helper_rejects_an_unknown_log_level():
+    from click.testing import CliRunner
+
+    from sentrypi_squid_enforcer.cli import main
+
+    r = CliRunner().invoke(main, ["--log-level", "verbose"])
+    assert r.exit_code == 2
 
 
 async def test_helper_process_logs_fail_open_to_stderr_only(unused_tcp_port):

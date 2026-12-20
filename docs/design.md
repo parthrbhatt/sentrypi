@@ -55,7 +55,7 @@ Encrypted DNS (DoH, DoT) doesn't matter for the explicit proxy, because the brow
 
 ## Squid configuration
 
-The whole phase one config is below, written for Squid 5 or 6 (Raspberry Pi OS Bookworm ships 5.7). The key design choice: the AI rule is a **deny** rule whose ACL matches when the helper answers OK, meaning "block". Anything that stops Squid getting an answer, such as an ERR from the helper, a full queue or a dead helper, leaves that ACL unmatched, so the request falls through to allow. That is what makes the gateway fail open.
+The whole phase one config is below, written for Squid 6 (Raspberry Pi OS Trixie, Debian 13 and Ubuntu 24.04 ship Squid 6 through `apt`, whose security updates keep flowing). The key design choice: the AI rule is a **deny** rule whose ACL matches when the helper answers OK, meaning "block". Anything that stops Squid getting an answer, such as an ERR from the helper, a full queue or a dead helper, leaves that ACL unmatched, so the request falls through to allow. That is what makes the gateway fail open.
 
 ```
 # /etc/squid/squid.conf  (phase one: explicit proxy, no caching, blocklists, AI decision per domain)
@@ -260,9 +260,9 @@ The helper is a thin adapter: it turns Squid's line protocol into an HTTP call t
 5. On timeout, connection refused or a malformed reply, write `<id> ERR log=failopen:<reason> req_id=<request ID>`.
 6. On stdin EOF, exit; Squid restarts helpers itself.
 
-**Request IDs.** Each lookup gets 16 random hex characters. The helper sends the ID to the engine as `X-Request-ID`, puts it on its own log line for the lookup, timeouts and errors included, and returns it to Squid as `req_id=` on every OK and ERR, fail-open ones too. The ID only ever travels back to Squid, never into the external ACL's input: Squid keys its helper cache on that input, so a per-request value there would make every request a cache miss. Squid caches the kv-pairs with the answer, so a request answered from Squid's cache logs the ID of the lookup that made the decision.
+**Request IDs.** Each lookup gets 16 random hex characters. The helper sends the ID to the engine as `X-Request-ID`, puts it on its own log line (the lookup line at `DEBUG`, fail-opens at `WARNING`), and returns it to Squid as `req_id=` on every OK and ERR, fail-open ones too. The ID only ever travels back to Squid, never into the external ACL's input: Squid keys its helper cache on that input, so a per-request value there would make every request a cache miss. Squid caches the kv-pairs with the answer, so a request answered from Squid's cache logs the ID of the lookup that made the decision.
 
-**Logs.** The helper writes one JSON line per lookup to stderr, which Squid puts in `cache.log`: `req_id`, `domain`, `verdict`, `tag`, `source`, `cached`, HTTP `status` and `latency_ms`, or `event: failopen` with its `reason`. Stdout carries protocol lines only.
+**Logs.** The helper writes JSON lines to stderr, which Squid puts in `cache.log`. A successful lookup is a `DEBUG` line (`req_id`, `domain`, `verdict`, `tag`, `source`, `cached`, HTTP `status` and `latency_ms`), so at the default `INFO` level it isn't written; a fail-open is a `WARNING` line (`event: failopen`, its `reason` and `req_id`), which always is. `--log-level debug` on the helper command in `squid.conf`, followed by `squid -k reconfigure`, turns the lookup lines on. Stdout carries protocol lines only.
 
 Squid passes only the domain (`%>rd`), not the client address. Adding `%>a` would let the engine decide per device, but it also makes Squid cache per device, so it waits for phase two.
 
@@ -646,7 +646,7 @@ Upgrading is `uv sync --frozen --all-packages` against a new `uv.lock`, then `sy
 Five logs, all kept on the Pi only. A request ID ties the first four together: the last field of an access.log line is the `req_id` on the helper's, the engine's and the decision log's lines for the same lookup, so any request can be followed from Squid to the decision (and the Jev call) that allowed or blocked it.
 
 - **Squid's access log:** one line per request, with the decision tag and the request ID. This gives volume per domain and per device.
-- **Helper log** (Squid's `cache.log`): one JSON line per lookup, with the verdict, tag, latency and any fail-open reason.
+- **Helper log** (Squid's `cache.log`): a `WARNING` JSON line per fail-open, with its reason, and at `--log-level debug` a `DEBUG` JSON line per successful lookup, with the verdict, tag and latency. Every successful lookup is still in the decision log, under the same request ID.
 - **Engine log** (the systemd journal, `journalctl -u sentrypi-decision-engine`): one JSON line per decision, with the verdict, source, tag, whether it was cached and the latency, plus startup, cache saves and Jev failures. Every line has an ISO 8601 UTC timestamp, level and logger name. Neither log holds URLs, paths, device addresses or keys: the helper and the engine only see domains.
 - **Bare-IP log** (`/var/log/squid/bare-ip/bare-ip.log`): one line per visit by a bare IP address that isn't on the IP allow list, kept eight weeks, to build that list (see "Visits by bare IP address").
 - **Decision log** (`/var/log/sentrypi/decisions.jsonl`): one line per decision actually made, not per request. Each line holds the time, the request ID of the request that asked, host, the facts sent to Jev, the full probabilities Jev returned, the model version, latency, tokens, the verdict, which rule fired and the policy version.

@@ -142,6 +142,8 @@ decision_log_req_id() {
 
 preflight() {
     command -v squid >/dev/null || die "Squid isn't installed: run 'sudo e2e/setup.sh'"
+    squid_version=$(squid -v 2>/dev/null | sed -n 's/^Squid Cache: Version \([0-9][0-9.]*\).*/\1/p')
+    [[ $squid_version == 6.* ]] || die "SentryPi needs Squid 6.x, but squid -v reports '${squid_version:-an unknown version}'"
     command -v curl >/dev/null || die "curl isn't installed"
     for addr in "$PI" "$DEVICE" "$ORIGIN"; do
         ip -o addr show | grep -q "inet $addr/" || die "$addr isn't on this machine: run 'sudo e2e/setup.sh'"
@@ -455,7 +457,8 @@ test_jev() {
     fi
     check "repeat visits answered from Squid's helper cache log the same ID" "$rid" "$(squid_req_ids ads.e2e.test)"
     check_contains "the engine logged its decision under that ID" '"domain": "ads.e2e.test"' "$(engine_log "$rid")"
-    check_contains "the helper logged its lookup under that ID" '"event": "lookup"' "$(helper_log "$rid")"
+    check "at the default log level, the helper logged nothing for that successful lookup" "" "$(helper_log "$rid")"
+    check "nor for any other successful lookup" "" "$(cat "$WORK/log/cache.log" "$WORK/squid.log" 2>/dev/null | grep -F '"event": "lookup"')"
     check "the decision log has Jev's answer under that ID" "$rid" "$(decision_log_req_id ads.e2e.test)"
     check "a likely malware site is refused over CONNECT" 307 "$(connect_status malware.e2e.test:443)"
     check "infrastructure is allowed" 200 "$(connect_status cdn.e2e.test:443)"

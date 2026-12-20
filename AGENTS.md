@@ -18,7 +18,7 @@ It decides on the domain name only. It never decrypts HTTPS, and it **fails open
 
 These were decided on purpose. Don't swap, "improve" or work around them in a pull request. If you think one is wrong, say so in the PR description or an issue and leave the code as it is.
 
-1. **Squid is the proxy** (Squid 5 or 6, as shipped by 64-bit Raspberry Pi OS). No nginx, HAProxy, Envoy or SSL bump in phase one.
+1. **Squid is the proxy** (Squid 6, as shipped by 64-bit Raspberry Pi OS Trixie). No nginx, HAProxy, Envoy or SSL bump in phase one.
 2. **The proxy and the decision engine stay separate.** Squid talks to the engine only through the helper, and the helper talks to the engine only over HTTP (`GET /v1/decide`). No policy, cache or Jev code in the helper, and no Squid-specific code in the engine. They are separate projects that never import each other (see the layout rules below). Later enforcers (DNS, WireGuard) must be able to reuse the engine unchanged.
 3. **Python 3.14**, standard CPython build, installed with **uv**, with **aiohttp** for the decision engine's HTTP server and **click** for every command. The Squid helper uses neither aiohttp nor the SDK: it speaks the little HTTP it needs over asyncio streams. One asyncio event loop; no threads, no free-threaded build.
 4. **64-bit Raspberry Pi OS only.** Wheels for aiohttp and pydantic-core exist for 64-bit Arm; don't add anything that has to compile on the Pi.
@@ -100,7 +100,7 @@ CI runs the same `uv sync --locked` and `uv run pytest` on Python 3.14 for every
 
 - Python 3.14 syntax and standard library first (`tomllib`, `sqlite3`, `asyncio.timeout`, `ipaddress`). Type hints on public functions.
 - Keep the Squid helper's imports light: only the standard library, click and structlog, because Squid restarts helpers on every reload. A test checks that it loads no aiohttp, SDK, shared code, or the optional packages structlog would pick up if installed (rich, colorama, better_exceptions).
-- Logs are structlog JSON lines on stderr, one event per helper lookup and per engine decision, carrying the `req_id` that also ends each access.log line. Add fields to that event rather than new lines. The helper's stdout is for protocol lines only.
+- Logs are structlog JSON lines on stderr, one event per helper lookup (at `DEBUG`; fail-opens are `WARNING`) and per engine decision, carrying the `req_id` that also ends each access.log line. Add fields to that event rather than new lines. The helper's stdout is for protocol lines only.
 - Commands use click, with help text for every command and option. The Squid helper prints nothing to stdout but protocol lines and never prompts.
 - No blocking calls on the event loop in the decision engine. File writes in the hot path must be small.
 - Don't add a dependency without a reason in the PR description. Current sets: common has `idna`, `publicsuffixlist`; the decision engine has `aiohttp`, `click`, `dnspython`, `structlog`, `typesafe-sdk`; the Squid enforcer has `click`, `structlog`; the HaGeZi job has `click`. Dev: `pytest`, `pytest-aiohttp`.

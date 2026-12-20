@@ -4,9 +4,13 @@ Squid drives it over stdin and stdout, so it never prompts or prints anything to
 but protocol lines. Logs go to stderr as JSON lines, which Squid writes to cache.log.
 """
 
+import logging
+
 import click
 
 from sentrypi_squid_enforcer import __version__
+
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 
 @click.command(context_settings={"help_option_names": ["-h", "--help"]})
@@ -19,11 +23,15 @@ from sentrypi_squid_enforcer import __version__
     help="Seconds to wait for the decision engine before answering ERR (allow).",
 )
 @click.option(
+    "--log-level", type=click.Choice(LOG_LEVELS, case_sensitive=False), default="INFO", show_default=True,
+    help="Lowest level to log. At INFO only fail-opens and warnings are logged; DEBUG adds a line per lookup.",
+)
+@click.option(
     "--test-delay", type=float, default=0.0, metavar="SECONDS",
     help="Sleep this long before each answer. Only for the queue overflow test.",
 )
 @click.version_option(__version__, prog_name="sentrypi-squid-enforcer")
-def main(service: str, timeout: float, test_delay: float) -> None:
+def main(service: str, timeout: float, log_level: str, test_delay: float) -> None:
     """Squid external ACL helper for SentryPi.
 
     Reads "<channel> <domain>" lines from Squid, asks the decision engine about each
@@ -36,5 +44,5 @@ def main(service: str, timeout: float, test_delay: float) -> None:
     """
     from sentrypi_squid_enforcer import helper, logs
 
-    logs.configure()
+    logs.configure(level=logging.getLevelNamesMapping()[log_level.upper()])
     helper.main(service, timeout, test_delay)

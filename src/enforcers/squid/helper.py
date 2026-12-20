@@ -166,7 +166,7 @@ class Helper:
             lookup.warning("failopen", reason=_reason(e), status=status, latency_ms=_ms(start))
             return
         self.write(reply)
-        lookup.info("lookup", verdict=d["verdict"], tag=d["tag"], source=d.get("source"),
+        lookup.debug("lookup", verdict=d["verdict"], tag=d["tag"], source=d.get("source"),
                     cached=d.get("cached"), status=status, latency_ms=_ms(start))
 
     async def run(self, reader: asyncio.StreamReader) -> None:
