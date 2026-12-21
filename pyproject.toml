@@ -36,7 +36,7 @@ sentrypi-hagezi-normal-updater = { workspace = true }
 testpaths = ["tests", "src"]
 # Test files in different projects may share a name.
 addopts = ["--import-mode=importlib"]
-# Lets the decision engine's tests import their shared fakes.
+# Lets the decision engine's tests import their shared mocks.
 pythonpath = ["src/decision-engine/tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

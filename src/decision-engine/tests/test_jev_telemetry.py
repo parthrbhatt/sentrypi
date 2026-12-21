@@ -4,7 +4,7 @@ import json
 
 import httpx2
 import pytest
-from engine_fakes import ADS, FakeJev, test_config as make_config
+from engine_mocks import ADS, MockJev, test_config as make_config
 
 from sentrypi_decision_engine.decider import Decider
 from sentrypi_decision_engine.jev import TypeSafeJev
@@ -28,13 +28,13 @@ def jev_events(entries):
 
 
 async def test_jev_answer_logs_its_telemetry_under_the_request_id(aiohttp_client, tmp_path, json_logs):
-    client, _ = await client_for(aiohttp_client, tmp_path, jev=FakeJev({"ads.example.com": PRICED_ADS}))
+    client, _ = await client_for(aiohttp_client, tmp_path, jev=MockJev({"ads.example.com": PRICED_ADS}))
     await client.get("/v1/decide", params={"domain": "ads.example.com"}, headers={"X-Request-ID": "t1"})
     (jev,) = jev_events(json_logs())
     assert jev["level"] == "info" and jev["req_id"] == "t1"
     assert {k: jev[k] for k in ("domain", "provider", "model", "verdict", "rule", "input_tokens",
                                 "output_tokens", "cost", "late")} == {
-        "domain": "ads.example.com", "provider": "fake", "model": "typesafe/jev-1.14", "verdict": "block",
+        "domain": "ads.example.com", "provider": "mock", "model": "typesafe/jev-1.14", "verdict": "block",
         "rule": "category", "input_tokens": 412, "output_tokens": 3, "cost": 0.0000173, "late": False}
     assert jev["tag"].startswith("jev:block:") and jev["latency_ms"] >= 0
     (line,) = decision_lines(tmp_path)
@@ -42,7 +42,7 @@ async def test_jev_answer_logs_its_telemetry_under_the_request_id(aiohttp_client
 
 
 async def test_cost_the_provider_does_not_report_is_logged_as_null(aiohttp_client, tmp_path, json_logs):
-    client, _ = await client_for(aiohttp_client, tmp_path, jev=FakeJev({"ads.example.com": ADS}))
+    client, _ = await client_for(aiohttp_client, tmp_path, jev=MockJev({"ads.example.com": ADS}))
     await client.get("/v1/decide", params={"domain": "ads.example.com"})
     (jev,) = jev_events(json_logs())
     assert "cost" in jev and jev["cost"] is None
@@ -59,7 +59,7 @@ async def test_cache_hits_log_no_jev_line(aiohttp_client, tmp_path, json_logs):
 
 
 async def test_a_late_answer_is_logged_as_late_under_the_request_that_asked(aiohttp_client, tmp_path, json_logs):
-    client, _ = await client_for(aiohttp_client, tmp_path, jev=FakeJev({"slow.example.com": PRICED_ADS}, delay=0.3))
+    client, _ = await client_for(aiohttp_client, tmp_path, jev=MockJev({"slow.example.com": PRICED_ADS}, delay=0.3))
     r = await client.get("/v1/decide", params={"domain": "slow.example.com"}, headers={"X-Request-ID": "late-1"})
     assert (await r.json())["tag"] == "failopen:timeout"
     await asyncio.sleep(0.4)
@@ -73,7 +73,7 @@ async def test_a_late_answer_is_logged_as_late_under_the_request_that_asked(aioh
 
 
 async def test_a_jev_error_logs_its_latency(aiohttp_client, tmp_path, json_logs):
-    client, _ = await client_for(aiohttp_client, tmp_path, jev=FakeJev(error=RuntimeError("boom")))
+    client, _ = await client_for(aiohttp_client, tmp_path, jev=MockJev(error=RuntimeError("boom")))
     await client.get("/v1/decide", params={"domain": "x.example.com"}, headers={"X-Request-ID": "e1"})
     (failed,) = jev_events(json_logs())
     assert (failed["req_id"], failed["level"], failed["late"]) == ("e1", "warning", False)
@@ -82,7 +82,7 @@ async def test_a_jev_error_logs_its_latency(aiohttp_client, tmp_path, json_logs)
 
 
 async def test_a_jev_call_past_its_timeout_is_logged_as_a_late_failure(aiohttp_client, tmp_path, json_logs):
-    client, decider = await client_for(aiohttp_client, tmp_path, jev=FakeJev(delay=2.0))
+    client, decider = await client_for(aiohttp_client, tmp_path, jev=MockJev(delay=2.0))
     await client.get("/v1/decide", params={"domain": "hang.example.com"}, headers={"X-Request-ID": "h1"})
     await asyncio.sleep(0.6)
     (failed,) = jev_events(json_logs())
@@ -92,7 +92,7 @@ async def test_a_jev_call_past_its_timeout_is_logged_as_a_late_failure(aiohttp_c
 
 
 async def test_shared_jev_call_is_logged_once_under_the_request_that_started_it(aiohttp_client, tmp_path, json_logs):
-    client, _ = await client_for(aiohttp_client, tmp_path, jev=FakeJev(delay=0.05))
+    client, _ = await client_for(aiohttp_client, tmp_path, jev=MockJev(delay=0.05))
     await asyncio.gather(*(client.get("/v1/decide", params={"domain": "same.example.com"},
                                      headers={"X-Request-ID": f"s{i}"}) for i in range(3)))
     (jev,) = jev_events(json_logs())
@@ -110,7 +110,7 @@ async def test_sdk_cost_comes_from_the_providers_usage(tmp_path):
     a = await jev.ask({"host": "ads.example.com"})
     await jev.aclose()
     assert a.cost == 0.0000173
-    d = Decider(make_config(tmp_path), FakeJev(default=a))
+    d = Decider(make_config(tmp_path), MockJev(default=a))
     await d.decide("ads.example.com")
     assert decision_lines(tmp_path)[0]["cost"] == 0.0000173
 

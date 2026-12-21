@@ -1,4 +1,4 @@
-"""A fake Jev for the end-to-end test: answers TypeSafe's POST /v1/systemone like OpenRouter.
+"""A mock Jev for the end-to-end test: answers TypeSafe's POST /v1/systemone like OpenRouter.
 
 The decision engine reaches it through an ordinary [jev.<provider>] table whose base_url
 points here, so no real Jev call is made and no API key is needed. The answer depends on
@@ -17,7 +17,7 @@ GET /calls returns how many times each host was asked about, so tests can check 
 lists never reach Jev and that the cache stops a second call. With --record, every request
 body is also appended to a file as one JSON line, so tests can check exactly what Jev was sent.
 
-    python e2e/fake_jev.py --listen 127.0.0.1:18081 --record requests.jsonl
+    python e2e/mock_jev.py --listen 127.0.0.1:18081 --record requests.jsonl
 """
 
 import argparse
@@ -34,7 +34,7 @@ CATEGORIES = ("general", "infrastructure", "ads_tracking", "malware_phishing", "
 def answer(category: dict[str, float], risk: list[float], block: float) -> dict:
     probs = {c: category.get(c, 0.0) for c in CATEGORIES}
     return {
-        "model": "fake/jev-e2e",
+        "model": "mock/jev-e2e",
         "usage": {"input_tokens": 100, "output_tokens": 3, "cost": 0.0},
         "answers": {
             "category": {"type": "choice", "choice": max(probs, key=probs.get), "confidence": max(probs.values()),
@@ -59,7 +59,7 @@ RULES: dict[str, tuple[float, int, dict]] = {
     "cdn": (0, 200, INFRA),
     "slow": (1.5, 200, ADS),
     "hang": (10, 200, GENERAL),
-    "error": (0, 500, {"error": {"message": "fake failure"}}),
+    "error": (0, 500, {"error": {"message": "mock failure"}}),
     "myallow": (0, 200, ADS),
 }
 
@@ -117,7 +117,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def log_message(self, format: str, *args: object) -> None:
-        print(f"fake-jev: {self.address_string()} {format % args}", flush=True)
+        print(f"mock-jev: {self.address_string()} {format % args}", flush=True)
 
 
 def main() -> None:
@@ -130,7 +130,7 @@ def main() -> None:
     host, _, port = args.listen.rpartition(":")
     server = ThreadingHTTPServer((host, int(port)), Handler)
     server.daemon_threads = True
-    print(f"fake-jev: listening on {args.listen}", flush=True)
+    print(f"mock-jev: listening on {args.listen}", flush=True)
     server.serve_forever()
 
 

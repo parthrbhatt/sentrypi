@@ -22,8 +22,8 @@ ADS = answer({"ads_tracking": 0.95, "general": 0.05}, block=0.97)
 SAFE = answer()
 
 
-class FakeJev:
-    provider = "fake"
+class MockJev:
+    provider = "mock"
 
     def __init__(self, answers: dict[str, JevAnswer] | None = None, default: JevAnswer = SAFE,
                  delay: float = 0.0, error: Exception | None = None) -> None:

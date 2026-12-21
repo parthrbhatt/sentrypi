@@ -11,8 +11,8 @@
 #      squid.conf's LAN addresses unchanged:
 #        192.168.4.2   the Pi (Squid and the block page)
 #        192.168.4.20  a device on the LAN (curl's source address)
-#        198.18.0.10   "the internet": the fake websites (a benchmarking range, not private)
-#   4. Lets ordinary users listen on ports 80 and up, so the fake websites can use 80 and
+#        198.18.0.10   "the internet": the mock websites (a benchmarking range, not private)
+#   4. Lets ordinary users listen on ports 80 and up, so the mock websites can use 80 and
 #      443 (the only ports squid.conf allows) without root.
 set -euo pipefail
 

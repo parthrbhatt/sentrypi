@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end test: real Squid, the real helper, decision engine and list builder, with a
-# fake Jev and fake websites, so it needs no internet and no API key. Each check is one
+# mock Jev and mock websites, so it needs no internet and no API key. Each check is one
 # curl through the proxy (or, where noted, one look at what Squid or the engine recorded).
 #
 #   sudo e2e/setup.sh     # once per machine: installs Squid, adds test addresses
@@ -22,11 +22,11 @@ WORK=$(cd "$WORK" && pwd)
 
 PI=192.168.4.2          # the Pi in deploy/squid/squid.conf: Squid and the block page
 DEVICE=192.168.4.20     # a device on the LAN (curl's source address)
-ORIGIN=198.18.0.10      # the fake websites
+ORIGIN=198.18.0.10      # the mock websites
 PROXY=http://$PI:3128
 ENGINE=http://127.0.0.1:8080
-FAKE_JEV_ADDR=127.0.0.1:18081
-FAKE_JEV=http://$FAKE_JEV_ADDR
+MOCK_JEV_ADDR=127.0.0.1:18081
+MOCK_JEV=http://$MOCK_JEV_ADDR
 SQUID_USER=${SENTRYPI_E2E_SQUID_USER:-proxy}
 # Its own service name, so its shared memory never clashes with the system's Squid.
 SQUID_SERVICE=sentrypie2e
@@ -93,7 +93,7 @@ connect_status() {
     curl -s -o /dev/null -w '%{http_connect}' --max-time 10 --interface "$DEVICE" -x "$PROXY" \
         --proxytunnel "http://$1/"
 }
-# What came back through a CONNECT tunnel (the fake websites speak plain HTTP on 443).
+# What came back through a CONNECT tunnel (the mock websites speak plain HTTP on 443).
 connect_body() { curl -s --max-time 10 --interface "$DEVICE" -x "$PROXY" --proxytunnel "http://$1/"; }
 
 decide() { curl -s --max-time 5 "$ENGINE/v1/decide?domain=$1"; }
@@ -109,7 +109,7 @@ bare_ip_log() {
     printf '%s' "$text"
 }
 json() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {}, {"d": d}))' "$1"; }
-jev_calls() { curl -s --max-time 5 "$FAKE_JEV/calls" | json "d.get('$1', 0)"; }
+jev_calls() { curl -s --max-time 5 "$MOCK_JEV/calls" | json "d.get('$1', 0)"; }
 
 # The tag Squid logged for a domain's newest request, waiting up to 5 s for the log to catch up.
 squid_tag() {
@@ -202,7 +202,7 @@ trap cleanup EXIT
 write_lists() {
     mkdir -p "$WORK/lists" "$WORK/squid-lists" "$WORK/state"
     cat >"$WORK/lists/allow.txt" <<'EOF'
-# The fake Jev would block myallow.*: the allow list must win without asking it.
+# The mock Jev would block myallow.*: the allow list must win without asking it.
 myallow.e2e.test
 # Also on block.txt: the allow list beats the blocklist.
 both.e2e.test
@@ -230,12 +230,12 @@ api = "127.0.0.1:8080"
 block_page = "$PI:8080"
 
 [jev]
-provider = "fake"
+provider = "mock"
 
-[jev.fake]
-base_url = "$FAKE_JEV"
-model = "fake/jev-e2e"
-key_env = "SENTRYPI_E2E_FAKE_KEY"
+[jev.mock]
+base_url = "$MOCK_JEV"
+model = "mock/jev-e2e"
+key_env = "SENTRYPI_E2E_MOCK_KEY"
 
 [cache]
 path = "$WORK/cache.sqlite"
@@ -265,7 +265,7 @@ EOF
 # deployed one. The helper's path points at a small recorder in $WORK/bin that copies
 # everything Squid sends it to log/helper-stdin.log and passes it on unchanged to the real
 # helper, so tests can check exactly what the helper is asked. Lines added at the end:
-#   pid_filename, hosts_file  so Squid runs unprivileged and finds the fake websites
+#   pid_filename, hosts_file  so Squid runs unprivileged and finds the mock websites
 #   dns_nameservers 127.0.0.1 so no lookup leaves the machine (the hosts file answers)
 #   netdb_filename none       nothing written under /var/spool/squid
 #   cache_effective_user      only when run as root
@@ -308,13 +308,13 @@ setup() {
     make_squid_conf
 
     start origin "$REPO/.venv/bin/python" "$REPO/e2e/origin.py" --address "$ORIGIN" --port 80 --port 443
-    start fake-jev "$REPO/.venv/bin/python" "$REPO/e2e/fake_jev.py" --listen "$FAKE_JEV_ADDR" \
-        --record "$WORK/fake-jev-requests.jsonl"
-    SENTRYPI_E2E_FAKE_KEY=fake-key-not-secret \
+    start mock-jev "$REPO/.venv/bin/python" "$REPO/e2e/mock_jev.py" --listen "$MOCK_JEV_ADDR" \
+        --record "$WORK/mock-jev-requests.jsonl"
+    SENTRYPI_E2E_MOCK_KEY=mock-key-not-secret \
         start engine "$REPO/.venv/bin/sentrypi-decision-engine" serve --config "$WORK/engine.toml"
     ENGINE_PID=${PIDS[-1]}
     wait_for origin "http://$ORIGIN/"
-    wait_for fake-jev "$FAKE_JEV/calls"
+    wait_for mock-jev "$MOCK_JEV/calls"
     wait_for engine "$ENGINE/healthz"
 
     build_lists --no-reload >"$WORK/lists-build.log" 2>&1 || die "list build failed; see $WORK/lists-build.log"
@@ -430,7 +430,7 @@ test_bare_ip() {
     check_contains "the bare-IP log records the block" "$DEVICE CONNECT $ORIGIN 443 TCP_DENIED/307" \
         "$(bare_ip_log "$DEVICE CONNECT $ORIGIN 443 TCP_DENIED")"
 
-    printf '# the fake websites\n198.18.0.0/24\nnot-an-address\n' >"$WORK/lists/allow-ip.txt"
+    printf '# the mock websites\n198.18.0.0/24\nnot-an-address\n' >"$WORK/lists/allow-ip.txt"
     build_lists >>"$WORK/lists-build.log" 2>&1 || fail "the list builder adds the IP allow list" "see $WORK/lists-build.log"
     check "the builder writes the IP allow list, skipping a bad line" "198.18.0.0/24" "$(cat "$WORK/squid-lists/allow-ip.squid")"
     local code=""
@@ -451,7 +451,7 @@ test_bare_ip() {
 }
 
 test_jev() {
-    log "Helper and decision engine, with the fake Jev"
+    log "Helper and decision engine, with the mock Jev"
     check "Jev's block sends plain HTTP to the AI block page" \
         "http://$PI:8080/blocked/ai?d=ads.e2e.test" "$(http_location http://ads.e2e.test/)"
     check_contains "the AI block page gives Jev's reason" "Advertising or tracking" "$(block_page http://ads.e2e.test/)"
@@ -470,9 +470,9 @@ test_jev() {
     check "nor for any other successful lookup" "" "$(cat "$WORK/log/cache.log" "$WORK/squid.log" 2>/dev/null | grep -F '"event": "lookup"')"
     check "the decision log has Jev's answer under that ID" "$rid" "$(decision_log_req_id ads.e2e.test)"
     check "the engine logged Jev's answer with its telemetry under that ID" \
-        "ads.e2e.test block category fake/jev-e2e 100 3 0.0 False True" \
+        "ads.e2e.test block category mock/jev-e2e 100 3 0.0 False True" \
         "$(jev_event "$rid" | json '" ".join(map(str, [d.get("domain"), d.get("verdict"), d.get("rule"), d.get("model"), d.get("input_tokens"), d.get("output_tokens"), d.get("cost"), d.get("late"), isinstance(d.get("latency_ms"), (int, float))]))')"
-    check "the decision log records Jev's latency, tokens, cost and that it wasn't late" "block category fake/jev-e2e 100 3 0.0 False" \
+    check "the decision log records Jev's latency, tokens, cost and that it wasn't late" "block category mock/jev-e2e 100 3 0.0 False" \
         "$(decision_line ads.e2e.test | json '" ".join(map(str, [d.get("verdict"), d.get("rule"), d.get("model"), d.get("input_tokens"), d.get("output_tokens"), d.get("cost"), d.get("late")]))')"
     check "a likely malware site is refused over CONNECT" 307 "$(connect_status malware.e2e.test:443)"
     check "infrastructure is allowed" 200 "$(connect_status cdn.e2e.test:443)"
@@ -571,7 +571,7 @@ log ""
 log "e2e: $PASSED passed, $FAILED failed, $KNOWN known issue(s). Logs and configs: $WORK"
 if ((FAILED)); then
     printf '  failed: %s\n' "${FAILURES[@]}"
-    for f in squid engine fake-jev; do
+    for f in squid engine mock-jev; do
         log "---- last lines of $f.log"
         tail -15 "$WORK/$f.log"
     done

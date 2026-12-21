@@ -70,7 +70,7 @@ def make_feed(n: int, extra: list[str] = ()) -> str:
     return "# feed\n" + "\n".join(f"ads{i}.example{i % 7}.com" for i in range(n)) + "\n" + "\n".join(extra) + "\n"
 
 
-class FakeSquid:
+class MockSquid:
     def __init__(self, parse_ok: bool = True, reconfigure_ok: bool = True):
         self.calls: list[list[str]] = []
         self.parse_ok = parse_ok
@@ -114,7 +114,7 @@ def test_build_writes_all_three_and_reloads(setup):
     cfg, src, out, state, _ = setup
     (src / "allow.txt").write_text("# mine\nbank.example\nlogin.bank.example\n")
     (src / "block.txt").write_text("games.example\n")
-    squid = FakeSquid()
+    squid = MockSquid()
     rc = lists.Builder(cfg, fetch=fetcher(make_feed(50, ["example3.com"])), run=squid).build()
     assert rc == 0
     assert read(out / "allow.squid") == [".bank.example"]
@@ -130,11 +130,11 @@ def test_build_writes_all_three_and_reloads(setup):
 def test_build_writes_ip_allow_list_and_bare_ip_mode(setup):
     cfg, src, out, _, tmp = setup
     (src / "allow-ip.txt").write_text("203.0.113.7\nnot an address\n")
-    assert lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=FakeSquid()).build() == 0
+    assert lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=MockSquid()).build() == 0
     assert read(out / "allow-ip.squid") == ["203.0.113.7"]
     conf = read(out / "bare-ip.conf")
     assert conf and all(line.startswith("#") for line in conf), "log-only mode adds no rule"
-    block = lists.Builder(replace(cfg, bare_ip="block"), fetch=fetcher(make_feed(30)), run=FakeSquid())
+    block = lists.Builder(replace(cfg, bare_ip="block"), fetch=fetcher(make_feed(30)), run=MockSquid())
     assert block.build() == 0
     assert "http_access deny ip_literal" in read(out / "bare-ip.conf")
     entries = [json.loads(line) for line in read(tmp / "changes.jsonl")]
@@ -143,9 +143,9 @@ def test_build_writes_ip_allow_list_and_bare_ip_mode(setup):
 
 def test_rejected_bare_ip_mode_goes_back(setup):
     cfg, _, out, _, _ = setup
-    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=FakeSquid()).build()
+    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=MockSquid()).build()
     rc = lists.Builder(replace(cfg, bare_ip="block"), fetch=fetcher(make_feed(30)),
-                       run=FakeSquid(parse_ok=False)).build()
+                       run=MockSquid(parse_ok=False)).build()
     assert rc == 1
     assert "http_access deny ip_literal" not in read(out / "bare-ip.conf")
     assert read(out / "allow-ip.squid") == ["192.0.2.255"]
@@ -153,18 +153,18 @@ def test_rejected_bare_ip_mode_goes_back(setup):
 
 def test_missing_own_lists_become_placeholder(setup):
     cfg, _, out, _, _ = setup
-    lists.Builder(cfg, fetch=fetcher(make_feed(20)), run=FakeSquid()).build()
+    lists.Builder(cfg, fetch=fetcher(make_feed(20)), run=MockSquid()).build()
     assert read(out / "allow.squid") == [".invalid"]
     assert read(out / "block.squid") == [".invalid"]
 
 
 def test_bad_feed_keeps_last_good_copy(setup):
     cfg, _, out, state, _ = setup
-    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=FakeSquid()).build()
+    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=MockSquid()).build()
     good = read(out / "feed.squid")
     # Too short, then lots of junk, then a network failure: each time the last good copy wins.
     for bad in (make_feed(3), make_feed(30, ["<html>"] * 10), None):
-        assert lists.Builder(cfg, fetch=fetcher(bad), run=FakeSquid()).build() == 0
+        assert lists.Builder(cfg, fetch=fetcher(bad), run=MockSquid()).build() == 0
         assert read(out / "feed.squid") == good
     assert not list(state.glob("*.download"))
 
@@ -173,33 +173,33 @@ def test_no_feed_ever_leaves_existing_feed_alone(setup):
     cfg, _, out, _, _ = setup
     out.mkdir()
     (out / "feed.squid").write_text(".kept.example\n")
-    lists.Builder(cfg, fetch=fetcher(None), run=FakeSquid()).build()
+    lists.Builder(cfg, fetch=fetcher(None), run=MockSquid()).build()
     assert read(out / "feed.squid") == [".kept.example"]
 
 
 def test_no_feed_and_no_file_gets_placeholder(setup):
     cfg, _, out, _, _ = setup
-    lists.Builder(cfg, fetch=fetcher(None), run=FakeSquid()).build()
+    lists.Builder(cfg, fetch=fetcher(None), run=MockSquid()).build()
     assert read(out / "feed.squid") == [".invalid"]
 
 
 def test_offline_uses_last_good_without_fetching(setup):
     cfg, _, out, _, _ = setup
-    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=FakeSquid()).build()
+    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=MockSquid()).build()
 
     def no_fetch(url, dest):
         raise AssertionError("should not download")
 
-    assert lists.Builder(cfg, fetch=no_fetch, run=FakeSquid()).build(download=False) == 0
+    assert lists.Builder(cfg, fetch=no_fetch, run=MockSquid()).build(download=False) == 0
     assert len(read(out / "feed.squid")) > 1
 
 
 def test_squid_rejects_lists_restores_old_ones(setup):
     cfg, src, out, _, _ = setup
     (src / "block.txt").write_text("old.example\n")
-    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=FakeSquid()).build()
+    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=MockSquid()).build()
     (src / "block.txt").write_text("new.example\n")
-    squid = FakeSquid(parse_ok=False)
+    squid = MockSquid(parse_ok=False)
     assert lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=squid).build() == 1
     assert read(out / "block.squid") == [".old.example"]
     assert ["squid", "-k", "reconfigure"] not in squid.calls
@@ -208,28 +208,28 @@ def test_squid_rejects_lists_restores_old_ones(setup):
 
 def test_first_run_rejected_removes_new_files(setup):
     cfg, _, out, _, _ = setup
-    assert lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=FakeSquid(parse_ok=False)).build() == 1
+    assert lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=MockSquid(parse_ok=False)).build() == 1
     assert not list(out.glob("*.squid"))
 
 
 def test_restart_mode(setup):
     cfg, *_ = setup
     from dataclasses import replace
-    squid = FakeSquid()
+    squid = MockSquid()
     lists.Builder(replace(cfg, reload="restart"), fetch=fetcher(make_feed(30)), run=squid).build()
     assert squid.calls == [["squid", "-k", "parse"], ["systemctl", "restart", "squid"]]
 
 
 def test_failed_reconfigure_falls_back_to_restart(setup):
     cfg, *_ = setup
-    squid = FakeSquid(reconfigure_ok=False)
+    squid = MockSquid(reconfigure_ok=False)
     assert lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=squid).build() == 0
     assert squid.calls[-2:] == [["squid", "-k", "reconfigure"], ["systemctl", "restart", "squid"]]
 
 
 def test_no_reload_runs_no_squid(setup):
     cfg, _, out, _, _ = setup
-    squid = FakeSquid()
+    squid = MockSquid()
     lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=squid).build(reload=False)
     assert squid.calls == []
     assert (out / "feed.squid").exists()
@@ -238,9 +238,9 @@ def test_no_reload_runs_no_squid(setup):
 def test_change_log_records_own_list_edits(setup):
     cfg, src, _, _, tmp = setup
     (src / "block.txt").write_text("a.example\nb.example\n")
-    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=FakeSquid()).build()
+    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=MockSquid()).build()
     (src / "block.txt").write_text("b.example\nc.example\n")
-    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=FakeSquid()).build()
+    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=MockSquid()).build()
     entries = [json.loads(line) for line in read(tmp / "changes.jsonl")]
     assert [(e["list"], e["added"], e["removed"]) for e in entries] == [
         ("block", ["a.example", "b.example"], []),
@@ -253,7 +253,7 @@ def test_fetch_refuses_plain_http(tmp_path):
         lists.fetch_feed("http://example.com/list.txt", tmp_path / "x")
 
 
-def test_cli_lists_with_fake_squid_binary(tmp_path):
+def test_cli_lists_with_mock_squid_binary(tmp_path):
     src, out, state = tmp_path / "src", tmp_path / "out", tmp_path / "state"
     src.mkdir()
     (src / "block.txt").write_text("games.example\nwww.games.example\n")
