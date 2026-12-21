@@ -22,7 +22,7 @@ def main(config_path: str, offline: bool, no_reload: bool) -> None:
 
     Downloads HaGeZi Normal, and reads your own allow.txt, block.txt and allow-ip.txt
     from [lists] source_dir (/etc/sentrypi/lists). It writes allow.squid, block.squid,
-    feed.squid, allow-ip.squid and bare-ip.conf (from [lists] bare_ip) to [lists]
+    feed.squid, allow-ip.squid and bare-ip-block.squid (from [lists] bare_ip) to [lists]
     output_dir (/etc/squid/sentrypi), checks them with `squid -k parse` and reloads
     Squid. If Squid rejects them, the old files go back. Run it as root after editing
     your lists or bare_ip.

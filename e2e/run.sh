@@ -30,7 +30,7 @@ MOCK_JEV=http://$MOCK_JEV_ADDR
 SQUID_USER=${SENTRYPI_E2E_SQUID_USER:-proxy}
 # Its own service name, so its shared memory never clashes with the system's Squid.
 SQUID_SERVICE=sentrypie2e
-# Stands in for /etc/squid: the builder writes the lists to sentrypi/, conf.d/ holds the package's debian.conf.
+# Stands in for /etc/squid: the builder writes the lists to sentrypi/.
 SQUID_ETC=$WORK/etc-squid
 SQUID_LISTS=$SQUID_ETC/sentrypi
 
@@ -114,10 +114,10 @@ bare_ip_log() {
 json() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {}, {"d": d}))' "$1"; }
 jev_calls() { curl -s --max-time 5 "$MOCK_JEV/calls" | json "d.get('$1', 0)"; }
 
-# The config files Squid's latest start or reload included, one per line.
-squid_included() {
-    awk -F'Processing Configuration File: ' 'NF > 1 { if ($2 ~ /\(depth 0\)$/) n = 0; else f[++n] = $2 }
-        END { for (i = 1; i <= n; i++) { sub(/ \(depth [0-9]+\)$/, "", f[i]); print f[i] } }' "$WORK/squid.log"
+# What Squid's latest start or reload logged about the bare_ip_block ACL's file.
+bare_ip_block_load() {
+    awk '/Processing Configuration File: .*\(depth 0\)/ { text = "" } /bare-ip-block\.squid/ { text = text $0 "\n" }
+        END { printf "%s", text }' "$WORK/squid.log"
 }
 squid_loads() { grep -c "Accepting HTTP Socket connections" "$WORK/squid.log"; }
 # Waits up to 10 s for Squid to finish a reload started after it had logged LOADS loads.
@@ -284,8 +284,8 @@ EOF
     chmod +x "$WORK/bin/squid"
 }
 
-# The deployed squid.conf with its paths moved into $WORK: /etc/squid/ becomes $SQUID_ETC, with
-# a copy of the Squid package's conf.d/debian.conf and, once the builder runs, sentrypi/. Every
+# The deployed squid.conf with its paths moved into $WORK: /etc/squid/ becomes $SQUID_ETC, which
+# holds sentrypi/ once the builder runs. Every
 # other line, including the LAN range, the access rules, the helper settings and the block
 # page addresses, is the deployed one. The helper's path points at a small recorder in
 # $WORK/bin that copies everything Squid sends it to log/helper-stdin.log and passes it on
@@ -302,8 +302,7 @@ make_squid_conf() {
     printf '#!/bin/sh\ntee -a "%s" | "%s" "$@"\n' \
         "$WORK/log/helper-stdin.log" "$REPO/.venv/bin/sentrypi-squid-enforcer" >"$WORK/bin/sentrypi-squid-enforcer"
     chmod 755 "$WORK/bin/sentrypi-squid-enforcer"
-    mkdir -p "$SQUID_ETC/conf.d"
-    cp /etc/squid/conf.d/debian.conf "$SQUID_ETC/conf.d/" || die "no /etc/squid/conf.d/debian.conf: install Debian's or Ubuntu's squid package"
+    mkdir -p "$SQUID_ETC"
     sed -e "s#/etc/squid/#$SQUID_ETC/#g" \
         -e "s#/opt/sentrypi/\.venv/bin/sentrypi-squid-enforcer#$WORK/bin/sentrypi-squid-enforcer#g" \
         -e "s#/opt/sentrypi/\.venv/bin/#$REPO/.venv/bin/#g" \
@@ -361,10 +360,11 @@ setup() {
 # ---- Tests
 
 test_fresh_install() {
-    log "Before the list builder has run (no sentrypi folder, so no bare-ip.conf)"
+    log "Before the list builder has run (no sentrypi folder, so no bare-ip-block.squid)"
     check "Squid started with no sentrypi folder" "no" "$([[ -e $SQUID_LISTS ]] && echo yes || echo no)"
     check "squid -k parse accepts the config" ok "$(squid_parse)"
-    check "the include read only the package's debian.conf" "$SQUID_ETC/conf.d/debian.conf" "$(squid_included)"
+    check_contains "Squid noted the missing bare-ip-block.squid and carried on" \
+        "ERROR: Can not open file $SQUID_LISTS/bare-ip-block.squid" "$(bare_ip_block_load)"
     check "an ordinary site is allowed" 200 "$(http_status http://allowed.e2e.test/)"
     check "a bare IP address is let through (log-only mode)" 200 "$(http_status "http://$ORIGIN/")"
     check_contains "and logged" "$DEVICE GET $ORIGIN 80 TCP_MISS/200" "$(bare_ip_log "$DEVICE GET $ORIGIN 80")"
@@ -378,8 +378,8 @@ test_fresh_install() {
     else
         fail "the first list build loads the lists into the running Squid" "see $WORK/lists-build.log"
     fi
-    check "and Squid now includes bare-ip.conf too" "$SQUID_ETC/conf.d/debian.conf $SQUID_LISTS/bare-ip.conf" \
-        "$(squid_included | paste -sd ' ')"
+    check "and Squid now reads bare-ip-block.squid without a complaint" "" "$(bare_ip_block_load)"
+    check "which holds the unused placeholder address in log-only mode" "192.0.2.255" "$(cat "$SQUID_LISTS/bare-ip-block.squid")"
 }
 
 test_squid_rules() {
@@ -464,8 +464,7 @@ test_bare_ip() {
 
     echo 'bare_ip = "block"' >>"$WORK/engine.toml"
     build_lists >>"$WORK/lists-build.log" 2>&1 || fail "the list builder switches to blocking" "see $WORK/lists-build.log"
-    check_contains "bare_ip = \"block\" puts the deny rule in bare-ip.conf" "http_access deny ip_literal" \
-        "$(cat "$SQUID_LISTS/bare-ip.conf")"
+    check "bare_ip = \"block\" makes bare_ip_block match every address" all "$(cat "$SQUID_LISTS/bare-ip-block.squid")"
     local where=""
     for _ in $(seq 1 25); do
         where=$(http_location "http://$ORIGIN/page?x=1")
@@ -479,7 +478,7 @@ test_bare_ip() {
     check_contains "the bare-IP log records the block" "$DEVICE CONNECT $ORIGIN 443 TCP_DENIED/307" \
         "$(bare_ip_log "$DEVICE CONNECT $ORIGIN 443 TCP_DENIED")"
 
-    test_missing_bare_ip_conf
+    test_missing_bare_ip_block_file
 
     printf '# the mock websites\n198.18.0.0/24\nnot-an-address\n' >"$WORK/lists/allow-ip.txt"
     build_lists >>"$WORK/lists-build.log" 2>&1 || fail "the list builder adds the IP allow list" "see $WORK/lists-build.log"
@@ -501,16 +500,17 @@ test_bare_ip() {
     check "allowed addresses get no line in the bare-IP log" "$before" "$(grep -c "$ORIGIN" "$WORK/log/bare-ip/bare-ip.log")"
 }
 
-# While blocking: a deleted bare-ip.conf, then a deleted sentrypi folder, mean log-only mode
-# until the builder runs again; Squid parses and reloads throughout.
-test_missing_bare_ip_conf() {
-    log "A missing bare-ip.conf, while blocking"
+# While blocking: a deleted bare-ip-block.squid, then a deleted sentrypi folder, mean log-only
+# mode until the builder runs again; Squid parses and reloads throughout.
+test_missing_bare_ip_block_file() {
+    log "A missing bare-ip-block.squid, while blocking"
     local tunnels
     tunnels=$(grep -c "CONNECT $ORIGIN 443 TCP_TUNNEL/200" "$WORK/log/bare-ip/bare-ip.log")
-    rm "$SQUID_LISTS/bare-ip.conf"
-    check "squid -k parse accepts the config without bare-ip.conf" ok "$(squid_parse)"
-    squid_reload || fail "Squid reloads without bare-ip.conf" "see $WORK/squid.log"
-    check "the reload read only the package's debian.conf" "$SQUID_ETC/conf.d/debian.conf" "$(squid_included)"
+    rm "$SQUID_LISTS/bare-ip-block.squid"
+    check "squid -k parse accepts the config without bare-ip-block.squid" ok "$(squid_parse)"
+    squid_reload || fail "Squid reloads without bare-ip-block.squid" "see $WORK/squid.log"
+    check_contains "Squid noted the missing file and carried on" \
+        "ERROR: Can not open file $SQUID_LISTS/bare-ip-block.squid" "$(bare_ip_block_load)"
     check "a bare IP address is let through again (log-only mode)" 200 "$(http_status "http://$ORIGIN/")"
     check "over CONNECT too" 200 "$(connect_status "$ORIGIN:443")"
     local now=""
@@ -528,16 +528,16 @@ test_missing_bare_ip_conf() {
     local loads
     loads=$(squid_loads)
     build_lists >>"$WORK/lists-build.log" 2>&1 && wait_for_reload "$loads" \
-        || fail "the list builder writes bare-ip.conf again" "see $WORK/lists-build.log"
+        || fail "the list builder writes bare-ip-block.squid again" "see $WORK/lists-build.log"
     check "the next list build writes it back, and bare IP addresses are blocked again" \
         "http://$PI:8080/blocked/ip?d=$ORIGIN" "$(http_location "http://$ORIGIN/")"
 
     log "A missing sentrypi folder, while blocking"
-    # A renamed copy, with blocking mode's bare-ip.conf, which the include must not read.
-    mv "$SQUID_LISTS" "$SQUID_ETC/sentrypi.old"
+    rm -r "$SQUID_LISTS"
     check "squid -k parse accepts the config without the folder" ok "$(squid_parse)"
     squid_reload || fail "Squid reloads without the folder" "see $WORK/squid.log"
-    check "the reload read only the package's debian.conf, not sentrypi.old" "$SQUID_ETC/conf.d/debian.conf" "$(squid_included)"
+    check_contains "Squid noted the missing file and carried on" \
+        "ERROR: Can not open file $SQUID_LISTS/bare-ip-block.squid" "$(bare_ip_block_load)"
     check "a bare IP address is let through (log-only mode)" 200 "$(http_status "http://$ORIGIN/")"
     check "an ordinary site is allowed" 200 "$(http_status http://allowed.e2e.test/)"
     check "a device outside the LAN range is still refused" 403 \
@@ -547,7 +547,6 @@ test_missing_bare_ip_conf() {
     loads=$(squid_loads)
     build_lists >>"$WORK/lists-build.log" 2>&1 && wait_for_reload "$loads" \
         || fail "the list builder makes the folder again" "see $WORK/lists-build.log"
-    rm -r "$SQUID_ETC/sentrypi.old"
     check "the next list build makes the folder again, and bare IP addresses are blocked again" \
         "http://$PI:8080/blocked/ip?d=$ORIGIN" "$(http_location "http://$ORIGIN/")"
     check "your blocklist blocks again" "http://$PI:8080/blocked/list?d=myblock.e2e.test" "$(http_location http://myblock.e2e.test/)"

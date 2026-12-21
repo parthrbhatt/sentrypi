@@ -257,7 +257,7 @@ sudo systemctl restart sentrypi-decision-engine
 sudo squid -k reconfigure
 ```
 
-`squid -k reconfigure` restarts the helpers so they run the new code. If a change touches files in `deploy/`, copy those again by hand. A new `squid.conf` copied before the builder has written `/etc/squid/sentrypi/bare-ip.conf` still loads, in log-only mode for bare IP addresses; run `sudo sentrypi-hagezi-normal-updater` to bring the file in.
+`squid -k reconfigure` restarts the helpers so they run the new code. If a change touches files in `deploy/`, copy those again by hand. A new `squid.conf` copied before the builder has written `/etc/squid/sentrypi/bare-ip-block.squid` still loads, in log-only mode for bare IP addresses; run `sudo sentrypi-hagezi-normal-updater` to bring the file in. An older install's `/etc/squid/sentrypi/bare-ip.conf` is no longer read once the new `squid.conf` is in place; the builder leaves it alone, so delete it by hand after that.
 
 ### If something looks wrong
 
