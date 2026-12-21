@@ -10,9 +10,10 @@ lists: this builds clean ones.
    entry already covered by a parent domain, add the leading dot, sort.
 3. Write allow.squid, block.squid and feed.squid. An empty list gets ".invalid", so Squid
    never sees an empty ACL.
-4. Write allow-ip.squid from your allow-ip.txt (IP addresses and ranges), and bare-ip.conf,
-   which squid.conf includes: empty in log-only mode, the rule that blocks visits by bare
-   IP address when [lists] bare_ip is "block".
+4. Write allow-ip.squid from your allow-ip.txt (IP addresses and ranges), and
+   bare-ip-block.squid from [lists] bare_ip: "all" when it is "block", so Squid blocks
+   visits by any bare IP address not on allow-ip.txt, and the unused placeholder in
+   log-only mode.
 5. Swap them in and run `squid -k parse`; if it fails, put the old files back and stop.
 6. Run `squid -k reconfigure`; if that fails, or config says so, restart Squid instead.
 
@@ -39,21 +40,11 @@ log = logging.getLogger(__name__)
 
 LISTS = ("allow", "block", "feed")
 EMPTY = ".invalid"
-# An empty allow-ip list gets this documentation address (RFC 5737), never on the internet,
+# An empty IP list gets this documentation address (RFC 5737), never on the internet,
 # so Squid never sees an empty ACL.
 EMPTY_IP = "192.0.2.255"
-# squid.conf includes this file at the place where visits by bare IP address are blocked.
-BARE_IP_CONF = {
-    "log": [
-        "# Written by sentrypi-hagezi-normal-updater from [lists] bare_ip in /etc/sentrypi/config.toml.",
-        "# Log-only mode: visits by bare IP address are logged to bare-ip.log and not blocked.",
-    ],
-    "block": [
-        "# Written by sentrypi-hagezi-normal-updater from [lists] bare_ip in /etc/sentrypi/config.toml.",
-        "# Blocking mode: visits by bare IP address not on allow-ip.txt are refused.",
-        "http_access deny ip_literal",
-    ],
-}
+# The addresses squid.conf's bare_ip_block ACL blocks; "all" is Squid's word for every address.
+BARE_IP_BLOCK = {"log": [EMPTY_IP], "block": ["all"]}
 MAX_FEED_BYTES = 64 * 1024 * 1024
 
 
@@ -245,14 +236,14 @@ class Builder:
                 continue
             files[f"{name}.squid"] = squid_lines(found or set())
         files["allow-ip.squid"] = self._own_ips()
-        files["bare-ip.conf"] = BARE_IP_CONF[self.cfg.bare_ip]
+        files["bare-ip-block.squid"] = BARE_IP_BLOCK[self.cfg.bare_ip]
         staged: list[str] = []
         for fname, lines in files.items():
             new = self.out / f"{fname}.new"
             new.write_text("\n".join(lines) + "\n", encoding="utf-8")
             new.chmod(0o644)
             staged.append(fname)
-            if fname.endswith(".squid"):
+            if fname.endswith(".squid") and fname != "bare-ip-block.squid":
                 empty = lines in ([EMPTY], [EMPTY_IP])
                 log.info("%s: %d entries", fname, 0 if empty else len(lines))
         log.info("visits by bare IP address: %s", "blocked" if self.cfg.bare_ip == "block" else "logged only")

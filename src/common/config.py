@@ -117,7 +117,7 @@ class LogConfig:
 class ListsConfig:
     # allow.txt, block.txt and allow-ip.txt, edited by you.
     source_dir: str = "/etc/sentrypi/lists"
-    # allow.squid, block.squid, feed.squid, allow-ip.squid and bare-ip.conf, read by Squid.
+    # allow.squid, block.squid, feed.squid, allow-ip.squid and bare-ip-block.squid, read by Squid.
     output_dir: str = "/etc/squid/sentrypi"
     # Last good feed download.
     state_dir: str = "/var/lib/sentrypi"

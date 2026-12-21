@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 from dataclasses import replace
 import sys
@@ -132,11 +133,10 @@ def test_build_writes_ip_allow_list_and_bare_ip_mode(setup):
     (src / "allow-ip.txt").write_text("203.0.113.7\nnot an address\n")
     assert lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=MockSquid()).build() == 0
     assert read(out / "allow-ip.squid") == ["203.0.113.7"]
-    conf = read(out / "bare-ip.conf")
-    assert conf and all(line.startswith("#") for line in conf), "log-only mode adds no rule"
+    assert read(out / "bare-ip-block.squid") == ["192.0.2.255"]
     block = lists.Builder(replace(cfg, bare_ip="block"), fetch=fetcher(make_feed(30)), run=MockSquid())
     assert block.build() == 0
-    assert "http_access deny ip_literal" in read(out / "bare-ip.conf")
+    assert read(out / "bare-ip-block.squid") == ["all"]
     entries = [json.loads(line) for line in read(tmp / "changes.jsonl")]
     assert ("allow-ip", ["203.0.113.7"], []) in [(e["list"], e["added"], e["removed"]) for e in entries]
 
@@ -147,8 +147,29 @@ def test_rejected_bare_ip_mode_goes_back(setup):
     rc = lists.Builder(replace(cfg, bare_ip="block"), fetch=fetcher(make_feed(30)),
                        run=MockSquid(parse_ok=False)).build()
     assert rc == 1
-    assert "http_access deny ip_literal" not in read(out / "bare-ip.conf")
+    assert read(out / "bare-ip-block.squid") == ["192.0.2.255"]
     assert read(out / "allow-ip.squid") == ["192.0.2.255"]
+
+
+@pytest.mark.parametrize("deleted", ["file", "folder"])
+def test_rebuild_restores_block_mode_after_deletion(setup, deleted):
+    cfg, _, out, _, _ = setup
+    cfg = replace(cfg, bare_ip="block")
+    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=MockSquid()).build()
+    if deleted == "file":
+        (out / "bare-ip-block.squid").unlink()
+    else:
+        shutil.rmtree(out)
+    assert lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=MockSquid()).build() == 0
+    assert read(out / "bare-ip-block.squid") == ["all"]
+
+
+def test_leftover_bare_ip_conf_stays_for_an_older_squid_conf(setup):
+    cfg, _, out, _, _ = setup
+    out.mkdir()
+    (out / "bare-ip.conf").write_text("http_access deny ip_literal\n")
+    lists.Builder(cfg, fetch=fetcher(make_feed(30)), run=MockSquid()).build()
+    assert read(out / "bare-ip.conf") == ["http_access deny ip_literal"]
 
 
 def test_missing_own_lists_become_placeholder(setup):

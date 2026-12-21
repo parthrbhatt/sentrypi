@@ -26,7 +26,6 @@ def test_squid_conf_uses_the_built_lists_and_the_helper():
     conf = (DEPLOY / "squid" / "squid.conf").read_text()
     for name in ("allow", "block", "feed", "allow-ip"):
         assert f'"/etc/squid/sentrypi/{name}.squid"' in conf
-    assert "\ninclude /etc/squid/sentrypi/bare-ip.conf\n" in conf
     assert "/opt/sentrypi/.venv/bin/sentrypi-squid-enforcer --service http://127.0.0.1:8080" in conf
 
 
@@ -59,16 +58,21 @@ def test_deploy_files_name_commands_that_exist():
     assert used and used <= scripts, used - scripts
 
 
-def test_bare_ip_rule_names_match_squid_conf():
-    from sentrypi_hagezi_normal_updater.builder import BARE_IP_CONF
+def test_bare_ip_block_is_a_dst_acl_on_the_builders_file():
+    from sentrypi_hagezi_normal_updater.builder import BARE_IP_BLOCK
 
     conf = (DEPLOY / "squid" / "squid.conf").read_text()
-    lines = conf.splitlines()
-    assert "acl ip_literal dstdom_regex" in conf and "deny_info" in conf and "blocked/ip?d=%H ip_literal" in conf
-    # The included rule comes after the IP allow rule and before the blocklists and Jev.
+    path = f"{config.ListsConfig().output_dir}/bare-ip-block.squid"
+    assert f'acl bare_ip_block dst "{path}"' in conf.splitlines()
+    assert BARE_IP_BLOCK == {"log": ["192.0.2.255"], "block": ["all"]}
+    assert not re.search(r"^include ", conf, re.MULTILINE)
+
+
+def test_bare_ip_rule_comes_after_the_ip_allow_rule_and_before_the_blocklists():
+    lines = (DEPLOY / "squid" / "squid.conf").read_text().splitlines()
+    assert any(line.startswith("acl ip_literal dstdom_regex -n ") for line in lines)
     order = [lines.index(x) for x in ("http_access allow localnet ip_literal my_allow_ip",
-                                       "include /etc/squid/sentrypi/bare-ip.conf",
+                                       "http_access deny ip_literal bare_ip_block",
                                        "http_access deny my_block", "http_access deny ai_blocked")]
     assert order == sorted(order)
-    assert [line for line in BARE_IP_CONF["block"] if not line.startswith("#")] == ["http_access deny ip_literal"]
-    assert all(line.startswith("#") for line in BARE_IP_CONF["log"])
+    assert "deny_info http://192.168.4.2:8080/blocked/ip?d=%H bare_ip_block" in lines
