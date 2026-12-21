@@ -1,11 +1,20 @@
 """Checks that the files in deploy/ agree with the code and with each other."""
 
+import glob
 import re
 from pathlib import Path
+
+import pytest
 
 from sentrypi_common import config
 
 DEPLOY = Path(__file__).parent.parent / "deploy"
+
+
+def bare_ip_include() -> str:
+    (line,) = [line for line in (DEPLOY / "squid" / "squid.conf").read_text().splitlines()
+               if line.startswith("include ")]
+    return line
 
 
 def test_example_config_loads_and_matches_defaults():
@@ -26,7 +35,6 @@ def test_squid_conf_uses_the_built_lists_and_the_helper():
     conf = (DEPLOY / "squid" / "squid.conf").read_text()
     for name in ("allow", "block", "feed", "allow-ip"):
         assert f'"/etc/squid/sentrypi/{name}.squid"' in conf
-    assert "\ninclude /etc/squid/sentrypi/bare-ip.conf\n" in conf
     assert "/opt/sentrypi/.venv/bin/sentrypi-squid-enforcer --service http://127.0.0.1:8080" in conf
 
 
@@ -67,8 +75,49 @@ def test_bare_ip_rule_names_match_squid_conf():
     assert "acl ip_literal dstdom_regex" in conf and "deny_info" in conf and "blocked/ip?d=%H ip_literal" in conf
     # The included rule comes after the IP allow rule and before the blocklists and Jev.
     order = [lines.index(x) for x in ("http_access allow localnet ip_literal my_allow_ip",
-                                       "include /etc/squid/sentrypi/bare-ip.conf",
+                                       bare_ip_include(),
                                        "http_access deny my_block", "http_access deny ai_blocked")]
     assert order == sorted(order)
     assert [line for line in BARE_IP_CONF["block"] if not line.startswith("#")] == ["http_access deny ip_literal"]
     assert all(line.startswith("#") for line in BARE_IP_CONF["log"])
+
+
+def test_bare_ip_include_is_one_pattern_under_etc_squid():
+    # Squid stops if any pattern on an include line matches no file.
+    pattern = bare_ip_include().removeprefix("include ")
+    assert " " not in pattern
+    assert pattern.startswith("/etc/squid/")
+    assert f"{config.ListsConfig().output_dir}/" == "/etc/squid/sentrypi/"
+
+
+# Files the include must never read: Squid's own, an admin's, dpkg's and the builder's.
+ETC_SQUID_OTHER_FILES = [
+    "squid.conf",
+    "errorpage.css",
+    "conf.d/other.conf",
+    "conf.d/delay.conf",
+    "conf.d/debian-local.conf",
+    "conf.d/debian.conf.dpkg-old",
+    "conf.d.bak/debian.conf",
+    "sentrypi.old/bare-ip.conf",
+    "sentrypi-old/bare-ip.conf",
+]
+SENTRYPI_OTHER_FILES = [
+    "sentrypi/allow.squid",
+    "sentrypi/extra.conf",
+    "sentrypi/bare-ip.conf.new",
+    "sentrypi/bare-ip.conf.old",
+]
+
+
+@pytest.mark.parametrize(("sentrypi", "included"), [
+    ([*SENTRYPI_OTHER_FILES, "sentrypi/bare-ip.conf"], ["conf.d/debian.conf", "sentrypi/bare-ip.conf"]),
+    (SENTRYPI_OTHER_FILES, ["conf.d/debian.conf"]),
+    ([], ["conf.d/debian.conf"]),
+], ids=["bare-ip.conf present", "bare-ip.conf missing", "sentrypi folder missing"])
+def test_bare_ip_include_matches_debian_conf_and_bare_ip_conf_only(tmp_path, sentrypi, included):
+    for name in ["conf.d/debian.conf", *ETC_SQUID_OTHER_FILES, *sentrypi]:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("")
+    pattern = bare_ip_include().removeprefix("include /etc/squid/")
+    assert sorted(glob.glob(f"{tmp_path}/{pattern}")) == [f"{tmp_path}/{name}" for name in included]

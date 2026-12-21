@@ -137,7 +137,7 @@ The first `curl` prints the engine's health. The second asks the Decision Model 
 
 ### 7. Build the lists, then switch Squid over
 
-Build the lists first. The Squid config reads the built files:
+Build the lists first. The Squid config reads the built files. If they're missing, Squid still starts, but without your lists, and visits by bare IP address are only logged until the builder runs:
 
 ```sh
 sudo sentrypi-hagezi-normal-updater --no-reload
@@ -257,7 +257,7 @@ sudo systemctl restart sentrypi-decision-engine
 sudo squid -k reconfigure
 ```
 
-`squid -k reconfigure` restarts the helpers so they run the new code. If a change touches files in `deploy/`, copy those again by hand.
+`squid -k reconfigure` restarts the helpers so they run the new code. If a change touches files in `deploy/`, copy those again by hand. A new `squid.conf` copied before the builder has written `/etc/squid/sentrypi/bare-ip.conf` still loads, in log-only mode for bare IP addresses; run `sudo sentrypi-hagezi-normal-updater` to bring the file in.
 
 ### If something looks wrong
 
