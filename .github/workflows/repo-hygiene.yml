@@ -1,0 +1,10 @@
+name: Repo hygiene
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  repo-hygiene:
+    uses: parthrbhatt/.github/.github/workflows/repo-hygiene.yml@v1
