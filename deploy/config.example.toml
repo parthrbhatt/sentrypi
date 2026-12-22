@@ -69,8 +69,13 @@ noul_block = 0.85
 noul_uncertain = 0.5
 
 [facts]
-# Look up the CNAME chain and send it to Jev with the host name.
+# Jev always gets a few numbers worked out from the name itself (punycode, depth, length,
+# randomness, digits, hyphens). These settings cover the DNS lookups added to them.
+# Look up the CNAME chain. false turns off every DNS lookup.
 cname_lookup = true
+# Also look up the host's public A and AAAA addresses and its registrable domain's NS records.
+dns_records = true
+# seconds for all lookups together; they run at the same time, within the 0.8 s budget
 dns_timeout = 0.3
 
 [log]

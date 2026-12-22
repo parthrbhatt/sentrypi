@@ -4,6 +4,7 @@ import json
 from engine_mocks import ADS, MockJev, test_config as make_config
 
 from sentrypi_decision_engine.decider import Decider
+from sentrypi_decision_engine.jev import Facts
 
 
 async def test_new_domain_asks_jev_then_cache_answers(tmp_path):
@@ -24,6 +25,15 @@ async def test_facts_sent_to_jev_hold_only_the_allowed_fields(tmp_path):
         "host": "login.paypa1-account.co.uk",
         "registrable_domain": "paypa1-account.co.uk",
         "tld": "co.uk",
+        "lexical": {
+            "punycode": False,
+            "subdomain_depth": 1,
+            "host_length": 26,
+            "domain_entropy": 3.18,
+            "max_label_entropy": 3.18,
+            "domain_digit_ratio": 0.07,
+            "domain_hyphens": 1,
+        },
         "cname_chain": [],
         "household_policy": d.cfg.policy.household_policy,
     }
@@ -89,6 +99,21 @@ async def test_decision_log_line(tmp_path):
     assert line["provider"] == "openrouter" and line["model"] == "typesafe/jev-1.14"
     assert line["policy_version"] == 1 and line["input_tokens"] == 400
     assert line["category"]["ads_tracking"] == 0.95
+
+
+async def test_decision_log_holds_the_facts_jev_was_sent(tmp_path):
+    class Resolver:
+        async def resolve(self, name, rdtype, lifetime=None):
+            raise TimeoutError
+
+    cfg = make_config(tmp_path, facts={"cname_lookup": True})
+    jev = MockJev()
+    d = Decider(cfg, jev, facts=Facts(cfg.facts, "p", resolver=Resolver()))
+    await d.decide("www.example.com")
+    line = json.loads((tmp_path / "decisions.jsonl").read_text())
+    assert line["facts"] == jev.calls[0]
+    assert line["facts"]["lexical"]["subdomain_depth"] == 1
+    assert line["facts"]["a_records"] == line["facts"]["ns_records"] == []
 
 
 async def test_aclose_closes_jev(tmp_path):

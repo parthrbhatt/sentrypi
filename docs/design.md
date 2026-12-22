@@ -318,7 +318,7 @@ The decision engine, the helper and the list builder are all Python 3.14. The wo
 |---|---|---|
 | aiohttp | The decision engine's HTTP server | It's built on asyncio, and it ships prebuilt wheels for Python 3.14 on 64-bit Arm, so nothing compiles on the Pi |
 | typesafe-sdk | Jev calls, to any provider | TypeSafe's own client, so the provider is one setting. It's pure Python, and its one compiled dependency, pydantic-core, has Python 3.14 wheels for 64-bit Arm. It brings pydantic and its own HTTP library, an estimated 10 to 20 MB more for the engine |
-| dnspython | CNAME chain for the Jev facts | Async DNS queries; the standard library can't read CNAME records |
+| dnspython | CNAME chain, A, AAAA and NS records for the Jev facts | Async DNS queries; the standard library can't read CNAME or NS records |
 | publicsuffixlist | Registrable domain (eTLD+1) | Bundles the public suffix list, so nothing is fetched at startup |
 | idna | Punycode | Follows the current IDNA rules; Python's built-in codec implements the older 2003 rules |
 | click | Every command's options and help text | Commands document themselves; it's small and pure Python, so the Squid helper can load it quickly |
@@ -382,7 +382,27 @@ The cache holds up to 50,000 entries in memory (a few megabytes) and is saved to
 
 ### Jev request
 
-Phase one sends Jev only what's free to know without decrypting anything: the host name, its registrable domain and TLD, and the CNAME chain from a DNS lookup the engine does itself. The household's policy goes into the instructions, so it can be changed in config without new code.
+Phase one sends Jev only what's free to know without decrypting anything: the host name, its registrable domain and TLD, lexical signals worked out from the name, and DNS records the engine looks up itself. The household's policy goes into the instructions, so it can be changed in config without new code.
+
+**Lexical signals** (`lexical`) are numbers a language model can't reliably count or compute from the name itself, worked out locally in microseconds. "Domain" here is the label the owner registered (`paypa1-account` in `login-secure.paypa1-account.com`, `my-blog` in `my-blog.github.io`); punycode labels are measured in their Unicode form.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `punycode` | bool | Any label starts with `xn--`: an international name, a common look-alike trick |
+| `subdomain_depth` | int | Labels left of the registrable domain: 1 for `www.example.co.uk` |
+| `host_length` | int | Characters in the host name; long names are typical of phishing |
+| `domain_entropy` | float, 2 places | Shannon entropy of the domain in bits per character; random-looking (DGA) names score high |
+| `max_label_entropy` | float, 2 places | The highest entropy of any label left of the public suffix, which catches random subdomains under an ordinary domain |
+| `domain_digit_ratio` | float, 2 places | Share of the domain's characters that are digits (`paypa1`) |
+| `domain_hyphens` | int | Hyphens in the domain (`secure-login-verify`) |
+
+**DNS records** come from lookups that run at the same time, all within `[facts] dns_timeout` (0.3 s) of the moment they start, inside the 0.8 s budget. Each lookup gives up on its own at that deadline, so a slow or failing one leaves an empty list and never costs the others their answers or fails the request. A lookup that times out, whether at that deadline or at dnspython's own lifetime, logs a `dns lookup timed out` warning with the queried `domain`, `rdtype` and `timeout`; ordinary misses (NXDOMAIN, no answer, no name servers) log nothing, and any other error logs `dns lookup failed` at debug:
+
+- `cname_chain`: the host's CNAME chain, up to 8 hops; a chain cut short by the deadline keeps the hops found.
+- `a_records` and `aaaa_records`: the host's addresses (following any CNAME), public addresses only, because a private one could be a device on the LAN and Squid refuses private destinations anyway.
+- `ns_records`: the name servers of the registrable domain, where the zone's NS records normally live; a host like `www.example.com` usually has none of its own. SentryPi deliberately doesn't look up NS for a delegated subdomain, one served by its own name servers.
+
+Lists are lower-case, without trailing dots, de-duplicated, sorted (addresses numerically) and capped at 4 entries, so an answer is deterministic and small. `cname_lookup = false` turns off every lookup and leaves `cname_chain` empty; `dns_records = false` keeps the CNAME chain and drops the three record lists from the facts, rather than sending empty lists Jev might read as a dead domain.
 
 Three questions are asked in one call:
 
@@ -399,7 +419,19 @@ This is TypeSafe's request shape, which every provider in the Jev provider setti
     "host": "login-secure.paypa1-account.com",
     "registrable_domain": "paypa1-account.com",
     "tld": "com",
+    "lexical": {
+      "punycode": false,
+      "subdomain_depth": 1,
+      "host_length": 31,
+      "domain_entropy": 3.18,
+      "max_label_entropy": 3.42,
+      "domain_digit_ratio": 0.07,
+      "domain_hyphens": 1
+    },
     "cname_chain": ["paypa1-account.com"],
+    "a_records": ["93.184.215.14"],
+    "aaaa_records": [],
+    "ns_records": ["ns1.cheap-dns.example", "ns2.cheap-dns.example"],
     "household_policy": "Family home with children. Block malware, phishing, ads and tracking, adult and gambling sites. Never block operating system updates, app stores, CDNs, login providers or APIs that apps depend on."
   },
   "questions": {
@@ -723,9 +755,10 @@ Most of the plan above also runs on every pull request, in the `e2e-tests` job, 
 - **Squid** is the distribution's Squid 6, run unprivileged with `deploy/squid/squid.conf` itself. The script moves its file paths into a temporary folder and adds five lines at the end: a PID file, a hosts file that points every test domain at the mock websites, `dns_nameservers 127.0.0.1` so no lookup leaves the machine, `netdb_filename none`, and `cache_effective_user` only when run as root. The LAN range, access rules, helper settings, block page addresses and log format are the deployed ones; the script stops if the deployed file gains a path it doesn't move. The helper's path points at a two-line recorder that copies what Squid sends the helper to `helper-stdin.log` and passes it on unchanged, so the test can check exactly what the helper is asked.
 - **Addresses:** `e2e/setup.sh` puts 192.168.4.2 (the Pi), 192.168.4.20 (a device) and 198.18.0.10 (the mock websites, a benchmarking range that isn't private) on the loopback interface, so the deployed addresses work unchanged. The mock websites answer plain HTTP on ports 80 and 443; CONNECT tests use `curl --proxytunnel` with an `http://` URL on port 443.
 - **Jev** is `e2e/mock_jev.py`, a small server that answers TypeSafe's `POST /v1/systemone` like OpenRouter, chosen by the host's first label (`ads.*` blocked, `cdn.*` infrastructure, `slow.*` answers after 1.5 s, `hang.*` never in time, `error.*` fails). The engine reaches it through an ordinary `[jev.mock]` provider table, so no code knows it's a test. It also saves every request it gets, so the test can check what Jev was sent.
+- **DNS:** the main engine runs with `cname_lookup = false`. A last phase starts a second engine with DNS on, inside a private mount namespace (`sudo unshare -m`) whose `/etc/resolv.conf` points at `e2e/mock_dns.py` on 127.53.0.1:53. That server answers a tiny fixed zone with public addresses (the engine keeps only those), returns NXDOMAIN for other names and never answers `dnsdrop.e2e.test`, so the real timeout path runs; it never forwards a query. The machine's own `/etc/resolv.conf` is untouched. Without root or passwordless sudo the phase is skipped and says so.
 - **Lists** are built by the real `sentrypi-hagezi-normal-updater --offline` from small allow, block and feed files, and one test edits `allow.txt` and runs it again, so `squid -k parse` and `squid -k reconfigure` run for real.
 
-It checks: refusing clients outside the LAN, CONNECT to ports other than 443 and private addresses; allowed sites over HTTP and CONNECT; the allow list beating the blocklist and Jev, subdomain matches, overlap removal, and that listed domains reach neither the helper nor Jev; visits by bare IP address in log-only mode (let through and logged with device, address and port, and summed up by the report script), in blocking mode (the IP block page over HTTP, 307 over CONNECT, a host name at the same address unaffected) and on the IP allow list (let through without the helper or a log line); Squid starting before the list builder has ever run, and parsing and reloading after `bare-ip-block.squid` or the whole `sentrypi` folder is deleted while blocking: log-only mode, every other rule unchanged, and the next build blocking again; Jev's blocks and allows reaching Squid with their log tags and the block page reasons; the request ID in Squid's log matching the helper's, the engine's and the decision log's lines, staying the same on visits answered from Squid's cache, and appearing on fail-open replies; plain-HTTP URLs with a path or a query string being blocked by the lists and Jev like the bare host, with only the host name reaching the helper and Jev and the query string appearing nowhere but at the website; the engine's cache; failing open on a slow Jev, a silent Jev and a stopped engine; the late answer reaching the cache; Jev's telemetry (latency, verdict, rule, model, tokens, cost and `late`) in the engine log and the decision log, including a late answer and a timed-out call logged as late under the request that asked; and the circuit breaker opening after five errors. It doesn't cover HTTPS to real sites, the queue overflow check, Chrome, memory, or anything specific to the Pi.
+It checks: refusing clients outside the LAN, CONNECT to ports other than 443 and private addresses; allowed sites over HTTP and CONNECT; the allow list beating the blocklist and Jev, subdomain matches, overlap removal, and that listed domains reach neither the helper nor Jev; visits by bare IP address in log-only mode (let through and logged with device, address and port, and summed up by the report script), in blocking mode (the IP block page over HTTP, 307 over CONNECT, a host name at the same address unaffected) and on the IP allow list (let through without the helper or a log line); Squid starting before the list builder has ever run, and parsing and reloading after `bare-ip-block.squid` or the whole `sentrypi` folder is deleted while blocking: log-only mode, every other rule unchanged, and the next build blocking again; Jev's blocks and allows reaching Squid with their log tags and the block page reasons; the request ID in Squid's log matching the helper's, the engine's and the decision log's lines, staying the same on visits answered from Squid's cache, and appearing on fail-open replies; plain-HTTP URLs with a path or a query string being blocked by the lists and Jev like the bare host, with only the host name reaching the helper and Jev and the query string appearing nowhere but at the website; the engine's cache; failing open on a slow Jev, a silent Jev and a stopped engine; the late answer reaching the cache; Jev's telemetry (latency, verdict, rule, model, tokens, cost and `late`) in the engine log and the decision log, including a late answer and a timed-out call logged as late under the request that asked; the circuit breaker opening after five errors; the lexical signals in the decision log and what Jev was sent; and, with DNS on, the A, AAAA, NS and CNAME facts (private addresses dropped), a name that doesn't exist, and unanswered lookups still decided by Jev within the budget, with a `dns lookup timed out` warning per lookup under the request's ID. It doesn't cover HTTPS to real sites, the queue overflow check, Chrome, memory, or anything specific to the Pi.
 
 Two things it found about the deployed config:
 
@@ -738,7 +771,7 @@ Two things it found about the deployed config:
 |---|---|---|
 | Jev is down, slow or rate-limited | No AI decisions | Fail open within 0.8 s, circuit breaker after 5 failures, lists still apply, long cache TTLs cover most traffic |
 | Jev blocks something important (an update server, a login provider) | Apps break in ways that are hard to trace | Infrastructure rule overrides blocks, strict thresholds, one-line allow-list fix, every block logged with its reason |
-| Sending browsing history to a cloud service | Every new host name the household visits leaves the house | Only the host name and DNS facts are sent, never URLs, paths or device addresses; each domain is sent once per cache period. Each provider's data retention terms are worth checking before go-live; Vercel offers zero data retention only with purchased credits or a paid plan |
+| Sending browsing history to a cloud service | Every new host name the household visits leaves the house | Only the host name, signals worked out from it and its public DNS records are sent, never URLs, paths or device addresses; each domain is sent once per cache period. Each provider's data retention terms are worth checking before go-live; Vercel offers zero data retention only with purchased credits or a paid plan |
 | Domain-only decisions are coarse | Can't block one page on a big site, can't see inside HTTPS | Accepted for phase one; a deliberate trade for not decrypting |
 | Blocking visits by bare IP address breaks something | An app, game, video call or smart-home device that connects to a raw address stops working | Log-only mode first: a week of the bare-IP log shows what connects by address, and `allow-ip.txt` covers it before blocking is switched on; each block is in the log with the device |
 | A missing `bare-ip-block.squid` | Blocking mode quietly stops | Squid starts in log-only mode and logs an error for the missing file; the builder writes the file back on its next run, daily at the latest, and the bare-IP log shows visits let through |

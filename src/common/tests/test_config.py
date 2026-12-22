@@ -14,6 +14,13 @@ def test_defaults_use_openrouter():
     assert cfg.policy.blocked_categories == ("malware_phishing", "ads_tracking", "adult", "gambling")
 
 
+def test_facts_lookups_default_on_and_old_facts_tables_still_load():
+    assert (parse({}).facts.cname_lookup, parse({}).facts.dns_records) == (True, True)
+    old = parse({"facts": {"cname_lookup": False, "dns_timeout": 0.2}}).facts
+    assert (old.cname_lookup, old.dns_records, old.dns_timeout) == (False, True, 0.2)
+    assert parse({"facts": {"dns_records": False}}).facts.dns_records is False
+
+
 def test_switch_provider_is_config_only():
     cfg = parse({"jev": {"provider": "vercel"}})
     assert cfg.jev.active.base_url == "https://ai-gateway.vercel.sh/typesafe"
@@ -39,6 +46,7 @@ def test_unknown_provider_is_an_error():
         {"jev": {"openrouter": {"url": "x"}}},
         {"cache": {"ttl_allow": "a day"}},
         {"facts": {"cname_lookup": 1}},
+        {"facts": {"dns_records": "yes"}},
         {"lists": {"reload": "kill"}},
         {"lists": {"bare_ip": "allow"}},
     ],
