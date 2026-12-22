@@ -4,22 +4,24 @@ The provider (OpenRouter, Vercel AI Gateway or TypeSafe direct) is only a base U
 a model name and an API key in config, so switching never needs a code change.
 
 Only what's free to know without decrypting anything goes to Jev: the host name, its
-registrable domain and TLD, the CNAME chain, and the household policy. Never URLs,
-paths or device addresses.
+registrable domain and TLD, lexical signals computed from the name, the CNAME chain, the
+host's public A and AAAA addresses, the registrable domain's NS records, and the household
+policy. Never URLs, paths or device addresses.
 """
 
 import asyncio
+import ipaddress
 import os
 from collections.abc import Mapping
 from typing import Any, Protocol
 
 import dns.asyncresolver
-import dns.exception
 import dns.resolver
 import structlog
 
 from sentrypi_common.config import FactsConfig, JevConfig
 from sentrypi_common.normalise import Host
+from sentrypi_decision_engine import lexical
 from sentrypi_decision_engine.policy import JevAnswer
 
 log = structlog.get_logger(__name__)
@@ -66,40 +68,72 @@ class Jev(Protocol):
     async def aclose(self) -> None: ...
 
 
-class Facts:
-    """Builds the state sent to Jev, including a CNAME lookup the service does itself."""
+MAX_RECORDS = 4
 
-    def __init__(self, cfg: FactsConfig, household_policy: str) -> None:
+
+class Facts:
+    """Builds the state sent to Jev: lexical signals, and DNS lookups the service does itself."""
+
+    def __init__(self, cfg: FactsConfig, household_policy: str, resolver: Any = None) -> None:
         self.cfg = cfg
         self.household_policy = household_policy
-        self._resolver: dns.asyncresolver.Resolver | None = None
+        self._resolver = resolver
 
-    async def cname_chain(self, name: str) -> list[str]:
-        if not self.cfg.cname_lookup:
-            return []
+    @property
+    def resolver(self) -> Any:
         if self._resolver is None:
             self._resolver = dns.asyncresolver.Resolver()
+        return self._resolver
+
+    async def cname_chain(self, name: str, deadline: float) -> list[str]:
         chain: list[str] = []
         try:
-            async with asyncio.timeout(self.cfg.dns_timeout):
+            async with asyncio.timeout_at(deadline):
                 current = name
                 for _ in range(8):
                     try:
-                        ans = await self._resolver.resolve(current, "CNAME", lifetime=self.cfg.dns_timeout)
+                        ans = await self.resolver.resolve(current, "CNAME", lifetime=self.cfg.dns_timeout)
                     except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.NoNameservers):
                         break
                     current = ans[0].target.to_text().rstrip(".").lower()
                     chain.append(current)
-        except (TimeoutError, dns.exception.DNSException):
+        except Exception:
             pass
         return chain
+
+    async def records(self, name: str, rdtype: str, deadline: float) -> list[str]:
+        try:
+            async with asyncio.timeout_at(deadline):
+                ans = await self.resolver.resolve(name, rdtype, lifetime=self.cfg.dns_timeout)
+            values = {rr.to_text().rstrip(".").lower() for rr in ans}
+            if rdtype == "NS":
+                return sorted(values)[:MAX_RECORDS]
+            # Private addresses could be LAN devices, and Squid refuses them anyway.
+            addresses = sorted(a for a in map(ipaddress.ip_address, values) if a.is_global)
+            return [str(a) for a in addresses[:MAX_RECORDS]]
+        except Exception:
+            return []
+
+    async def dns_facts(self, host: Host) -> dict[str, list[str]]:
+        if not self.cfg.cname_lookup:
+            return {"cname_chain": []}
+        deadline = asyncio.get_running_loop().time() + self.cfg.dns_timeout
+        lookups = {"cname_chain": self.cname_chain(host.name, deadline)}
+        if self.cfg.dns_records:
+            lookups |= {
+                "a_records": self.records(host.name, "A", deadline),
+                "aaaa_records": self.records(host.name, "AAAA", deadline),
+                "ns_records": self.records(host.registrable, "NS", deadline),
+            }
+        return dict(zip(lookups, await asyncio.gather(*lookups.values())))
 
     async def build(self, host: Host) -> dict[str, Any]:
         return {
             "host": host.name,
             "registrable_domain": host.registrable,
             "tld": host.tld,
-            "cname_chain": await self.cname_chain(host.name),
+            "lexical": lexical.features(host),
+            **await self.dns_facts(host),
             "household_policy": self.household_policy,
         }
 

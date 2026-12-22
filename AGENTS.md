@@ -111,7 +111,7 @@ CI runs the same `uv sync --locked` and `uv run pytest` on Python 3.14 for every
 ## Guardrails
 
 - **Never commit an API key, token or password**, not even in tests or examples. Examples use placeholders like `sk-or-REPLACE_ME`. Keys live only in `/etc/sentrypi/secrets.env` (mode 600) on the Pi. `.gitignore` covers `*.env` except `*.env.example`.
-- **Don't send more to Jev than the doc allows:** host name, registrable domain, TLD, CNAME chain and the household policy. Never URLs, paths or device addresses.
+- **Don't send more to Jev than the doc allows:** host name, registrable domain, TLD, lexical signals computed from the name (`lexical`), CNAME chain, the host's public A and AAAA addresses, the registrable domain's NS records and the household policy. Never URLs, paths or device addresses.
 - **Never weaken the Squid access rules** (LAN only, CONNECT to 443 only, no private destinations) to make something work.
 - **Keep the design doc current.** A pull request that changes how SentryPi works (behaviour, config keys, API shapes, paths, thresholds, deployment) updates `docs/design.md` in the same pull request. Code and design never drift apart.
 - **Keep changes small and tested.** One concern per pull request, with tests for the behaviour it changes. Work on a branch and open a PR; don't push to `main`.

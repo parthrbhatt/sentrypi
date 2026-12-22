@@ -27,7 +27,7 @@ Device  →  Squid (:3128)  →  website
 
 Squid checks lists before it asks anyone else. The helper is a thin adapter: it calls `GET /v1/decide` and answers Squid with `OK` (block) or `ERR` (allow). Any timeout, error or missing key is `ERR` with a `failopen:` tag, so the request is allowed. The helper holds no policy and no cache.
 
-The decision engine normalises the host name, answers from its cache, or asks the Decision Model. The request carries the host name, the registrable domain, the TLD, the CNAME chain and the household policy. URLs, paths and device addresses stay on the LAN.
+The decision engine normalises the host name, answers from its cache, or asks the Decision Model. The request carries the host name, the registrable domain, the TLD, a few numbers worked out from the name (punycode, subdomain depth, length, randomness, digits, hyphens), the CNAME chain, the host's public A and AAAA addresses, the registrable domain's name servers and the household policy. URLs, paths and device addresses stay on the LAN.
 
 A visit to a bare IP address, such as `http://203.0.113.7/`, matches no domain list. The Decision Model is not asked. Squid logs those visits and, when you turn it on, blocks them unless the address is on the IP allow list. See [Operating and troubleshooting](#operating-and-troubleshooting).
 

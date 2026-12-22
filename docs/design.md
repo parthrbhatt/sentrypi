@@ -318,7 +318,7 @@ The decision engine, the helper and the list builder are all Python 3.14. The wo
 |---|---|---|
 | aiohttp | The decision engine's HTTP server | It's built on asyncio, and it ships prebuilt wheels for Python 3.14 on 64-bit Arm, so nothing compiles on the Pi |
 | typesafe-sdk | Jev calls, to any provider | TypeSafe's own client, so the provider is one setting. It's pure Python, and its one compiled dependency, pydantic-core, has Python 3.14 wheels for 64-bit Arm. It brings pydantic and its own HTTP library, an estimated 10 to 20 MB more for the engine |
-| dnspython | CNAME chain for the Jev facts | Async DNS queries; the standard library can't read CNAME records |
+| dnspython | CNAME chain, A, AAAA and NS records for the Jev facts | Async DNS queries; the standard library can't read CNAME or NS records |
 | publicsuffixlist | Registrable domain (eTLD+1) | Bundles the public suffix list, so nothing is fetched at startup |
 | idna | Punycode | Follows the current IDNA rules; Python's built-in codec implements the older 2003 rules |
 | click | Every command's options and help text | Commands document themselves; it's small and pure Python, so the Squid helper can load it quickly |
@@ -382,7 +382,27 @@ The cache holds up to 50,000 entries in memory (a few megabytes) and is saved to
 
 ### Jev request
 
-Phase one sends Jev only what's free to know without decrypting anything: the host name, its registrable domain and TLD, and the CNAME chain from a DNS lookup the engine does itself. The household's policy goes into the instructions, so it can be changed in config without new code.
+Phase one sends Jev only what's free to know without decrypting anything: the host name, its registrable domain and TLD, lexical signals worked out from the name, and DNS records the engine looks up itself. The household's policy goes into the instructions, so it can be changed in config without new code.
+
+**Lexical signals** (`lexical`) are numbers a language model can't reliably count or compute from the name itself, worked out locally in microseconds. "Domain" here is the label the owner registered (`paypa1-account` in `login-secure.paypa1-account.com`, `my-blog` in `my-blog.github.io`); punycode labels are measured in their Unicode form.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `punycode` | bool | Any label starts with `xn--`: an international name, a common look-alike trick |
+| `subdomain_depth` | int | Labels left of the registrable domain: 1 for `www.example.co.uk` |
+| `host_length` | int | Characters in the host name; long names are typical of phishing |
+| `domain_entropy` | float, 2 places | Shannon entropy of the domain in bits per character; random-looking (DGA) names score high |
+| `max_label_entropy` | float, 2 places | The highest entropy of any label left of the public suffix, which catches random subdomains under an ordinary domain |
+| `domain_digit_ratio` | float, 2 places | Share of the domain's characters that are digits (`paypa1`) |
+| `domain_hyphens` | int | Hyphens in the domain (`secure-login-verify`) |
+
+**DNS records** come from lookups that run at the same time, all within `[facts] dns_timeout` (0.3 s) of the moment they start, inside the 0.8 s budget. Each lookup gives up on its own at that deadline, so a slow or failing one leaves an empty list and never costs the others their answers or fails the request:
+
+- `cname_chain`: the host's CNAME chain, up to 8 hops; a chain cut short by the deadline keeps the hops found.
+- `a_records` and `aaaa_records`: the host's addresses (following any CNAME), public addresses only, because a private one could be a device on the LAN and Squid refuses private destinations anyway.
+- `ns_records`: the name servers of the registrable domain, where the zone's NS records normally live; a host like `www.example.com` usually has none of its own.
+
+Lists are lower-case, without trailing dots, de-duplicated, sorted (addresses numerically) and capped at 4 entries, so an answer is deterministic and small. `cname_lookup = false` turns off every lookup and leaves `cname_chain` empty; `dns_records = false` keeps the CNAME chain and drops the three record lists from the facts, rather than sending empty lists Jev might read as a dead domain.
 
 Three questions are asked in one call:
 
@@ -399,7 +419,19 @@ This is TypeSafe's request shape, which every provider in the Jev provider setti
     "host": "login-secure.paypa1-account.com",
     "registrable_domain": "paypa1-account.com",
     "tld": "com",
+    "lexical": {
+      "punycode": false,
+      "subdomain_depth": 1,
+      "host_length": 31,
+      "domain_entropy": 3.18,
+      "max_label_entropy": 3.42,
+      "domain_digit_ratio": 0.07,
+      "domain_hyphens": 1
+    },
     "cname_chain": ["paypa1-account.com"],
+    "a_records": ["93.184.215.14"],
+    "aaaa_records": [],
+    "ns_records": ["ns1.cheap-dns.example", "ns2.cheap-dns.example"],
     "household_policy": "Family home with children. Block malware, phishing, ads and tracking, adult and gambling sites. Never block operating system updates, app stores, CDNs, login providers or APIs that apps depend on."
   },
   "questions": {
@@ -738,7 +770,7 @@ Two things it found about the deployed config:
 |---|---|---|
 | Jev is down, slow or rate-limited | No AI decisions | Fail open within 0.8 s, circuit breaker after 5 failures, lists still apply, long cache TTLs cover most traffic |
 | Jev blocks something important (an update server, a login provider) | Apps break in ways that are hard to trace | Infrastructure rule overrides blocks, strict thresholds, one-line allow-list fix, every block logged with its reason |
-| Sending browsing history to a cloud service | Every new host name the household visits leaves the house | Only the host name and DNS facts are sent, never URLs, paths or device addresses; each domain is sent once per cache period. Each provider's data retention terms are worth checking before go-live; Vercel offers zero data retention only with purchased credits or a paid plan |
+| Sending browsing history to a cloud service | Every new host name the household visits leaves the house | Only the host name, signals worked out from it and its public DNS records are sent, never URLs, paths or device addresses; each domain is sent once per cache period. Each provider's data retention terms are worth checking before go-live; Vercel offers zero data retention only with purchased credits or a paid plan |
 | Domain-only decisions are coarse | Can't block one page on a big site, can't see inside HTTPS | Accepted for phase one; a deliberate trade for not decrypting |
 | Blocking visits by bare IP address breaks something | An app, game, video call or smart-home device that connects to a raw address stops working | Log-only mode first: a week of the bare-IP log shows what connects by address, and `allow-ip.txt` covers it before blocking is switched on; each block is in the log with the device |
 | A missing `bare-ip-block.squid` | Blocking mode quietly stops | Squid starts in log-only mode and logs an error for the missing file; the builder writes the file back on its next run, daily at the latest, and the bare-IP log shows visits let through |

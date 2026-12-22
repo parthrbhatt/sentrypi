@@ -102,9 +102,11 @@ class PolicyConfig:
 
 @dataclass(frozen=True)
 class FactsConfig:
-    # Look up the CNAME chain to send to Jev.
+    # Look up the CNAME chain to send to Jev. False turns off every DNS lookup.
     cname_lookup: bool = True
-    # Seconds for the whole CNAME lookup; it counts against the 0.8 s budget.
+    # Also look up A and AAAA for the host and NS for its registrable domain.
+    dns_records: bool = True
+    # Seconds for all DNS lookups together; they run in parallel and count against the 0.8 s budget.
     dns_timeout: float = 0.3
 
 
