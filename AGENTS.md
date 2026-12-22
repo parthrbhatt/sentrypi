@@ -94,6 +94,8 @@ e2e/run.sh              # every check is one curl; logs and configs stay in the 
 
 Run it after changing `deploy/squid/squid.conf`, the helper, or how the engine decides or fails open. Its Squid config is the deployed file with only the paths moved, so a new path in squid.conf needs a matching line in `make_squid_conf` in `e2e/run.sh` (the script stops and says so). If you're root, Squid switches to the `proxy` user, which must be able to run `.venv/bin/sentrypi-squid-enforcer`; the script says which folder blocks it. A `known` line in its output is an issue already reported, which doesn't fail the run; `FIXED` means it now passes and should become a normal check.
 
+New functionality gets an e2e check in `e2e/run.sh` where it makes sense: anything that changes what Squid, the helper or the engine does on a real request, or what they log. Like the rest of the suite, it must need no internet or API key.
+
 CI runs the same `uv sync --locked` and `uv run pytest` on Python 3.14 for every pull request and every push to `main` (`.github/workflows/tests.yml`), and the `e2e-tests` job runs `e2e/setup.sh` and `e2e/run.sh` beside it. Merge only when both checks are green. `--locked` also fails it when `uv.lock` is out of date, so run `uv lock` and commit the lock with any dependency change.
 
 ## Coding conventions

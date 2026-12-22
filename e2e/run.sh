@@ -27,6 +27,10 @@ PROXY=http://$PI:3128
 ENGINE=http://127.0.0.1:8080
 MOCK_JEV_ADDR=127.0.0.1:18081
 MOCK_JEV=http://$MOCK_JEV_ADDR
+# The mock DNS server for the engine's lookups: its own loopback address, so port 53 is free.
+MOCK_DNS_IP=127.53.0.1
+ENGINE_LOG=$WORK/engine.log
+DECISIONS=$WORK/decisions.jsonl
 SQUID_USER=${SENTRYPI_E2E_SQUID_USER:-proxy}
 # Its own service name, so its shared memory never clashes with the system's Squid.
 SQUID_SERVICE=sentrypie2e
@@ -42,13 +46,15 @@ DOMAINS=(
     myallow.e2e.test myblock.e2e.test ads.myblock.e2e.test both.e2e.test
     feed.e2e.test www.feed.e2e.test unfeed.e2e.test
     error1.e2e.test error2.e2e.test error3.e2e.test error4.e2e.test error5.e2e.test error6.e2e.test
-    ads2.e2e.test query.e2e.test
+    ads2.e2e.test query.e2e.test secure.xn--pypal-l0gin-yij.test
+    records.e2e.test alias.e2e.test nxdomain.e2e.test dnsdrop.e2e.test
 )
 
 PIDS=()
 PASSED=0
 FAILED=0
 KNOWN=0
+SKIPPED=0
 FAILURES=()
 
 log() { printf '%s\n' "$*"; }
@@ -56,6 +62,9 @@ die() { printf 'e2e: %s\n' "$*" >&2; exit 2; }
 
 pass() { PASSED=$((PASSED + 1)); printf '  ok    %s\n' "$1"; }
 fail() { FAILED=$((FAILED + 1)); FAILURES+=("$1"); printf '  FAIL  %s\n        %s\n' "$1" "$2"; }
+
+# A group of checks this machine can't run, with the reason. It never fails the run.
+skip() { SKIPPED=$((SKIPPED + 1)); printf '  skip  %s\n        %s\n' "$1" "$2"; }
 
 # A check that fails today for a reason already reported, and is kept so the run says so.
 # It never fails the run; if it starts passing, the run says to turn it back into a check.
@@ -111,7 +120,7 @@ bare_ip_log() {
     done
     printf '%s' "$text"
 }
-json() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {}, {"d": d}))' "$1"; }
+json() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {"json": json, "d": d}))' "$1"; }
 jev_calls() { curl -s --max-time 5 "$MOCK_JEV/calls" | json "d.get('$1', 0)"; }
 
 # What Squid's latest start or reload logged about the bare_ip_block ACL's file.
@@ -156,15 +165,22 @@ squid_req_ids() { awk -v d="$1" '$7 == d { print $9 }' "$WORK/log/access.log" | 
 # The helper's JSON log lines (its stderr, which Squid writes to cache.log) for one request ID.
 helper_log() { cat "$WORK/log/cache.log" "$WORK/squid.log" 2>/dev/null | grep -F "\"req_id\": \"$1\""; }
 # The engine's JSON log lines for one request ID.
-engine_log() { grep -F "\"req_id\": \"$1\"" "$WORK/engine.log"; }
+engine_log() { grep -F "\"req_id\": \"$1\"" "$ENGINE_LOG"; }
 decision_log_req_id() {
     python3 -c 'import json,sys; print(*[d["req_id"] for d in map(json.loads, open(sys.argv[1])) if d["host"] == sys.argv[2]])' \
-        "$WORK/decisions.jsonl" "$1"
+        "$DECISIONS" "$1"
 }
 # One host's line in decisions.jsonl, or {}.
 decision_line() {
     python3 -c 'import json,sys; print(json.dumps(next((d for d in map(json.loads, open(sys.argv[1])) if d["host"] == sys.argv[2]), {})))' \
-        "$WORK/decisions.jsonl" "$1"
+        "$DECISIONS" "$1"
+}
+# The facts a host's decision log line records, as JSON.
+decision_facts() { decision_line "$1" | json 'json.dumps(d.get("facts", {}))'; }
+# The state the mock Jev was sent about a host, as JSON, or {}.
+jev_sent() {
+    python3 -c 'import json,sys; print(json.dumps(next((b["state"] for b in map(json.loads, open(sys.argv[1])) if b["state"]["host"] == sys.argv[2]), {})))' \
+        "$WORK/mock-jev-requests.jsonl" "$1"
 }
 # The engine's "jev" log line (one per Jev answer) for one request ID, or {}.
 jev_event() {
@@ -603,6 +619,21 @@ test_plain_http_urls() {
         "$(grep -rl --exclude=origin.log "$marker" "$WORK")"
 }
 
+test_lexical() {
+    log "Lexical signals in the facts sent to Jev"
+    local host=secure.xn--pypal-l0gin-yij.test
+    check "a look-alike punycode site is allowed by the mock Jev" 200 "$(http_status "http://$host/")"
+    # Its domain is pаypal-l0gin with a Cyrillic а: 12 characters, p and l twice (3.25 bits
+    # each), one digit (1/12) and one hyphen. secure is the only subdomain.
+    check "the decision log has every lexical signal, with the right values" \
+        "punycode=True subdomain_depth=1 host_length=31 domain_entropy=3.25 max_label_entropy=3.25 domain_digit_ratio=0.08 domain_hyphens=1" \
+        "$(decision_facts "$host" | json '" ".join(f"{k}={v}" for k, v in d.get("lexical", {}).items())')"
+    check "Jev was sent the same facts" "$(decision_facts "$host")" "$(jev_sent "$host")"
+    check "with DNS off, the facts hold no DNS records and an empty CNAME chain" \
+        "cname_chain host household_policy lexical registrable_domain tld []" \
+        "$(decision_facts "$host" | json '" ".join(sorted(d)) + " " + str(d.get("cname_chain"))')"
+}
+
 test_cache() {
     log "Cache"
     check "a new site is allowed" 200 "$(http_status http://cached.e2e.test/)"
@@ -660,23 +691,89 @@ test_fail_open() {
     check_contains "and a request ID the helper logged with the reason" '"reason": "refused"' "$(helper_log "$rid")"
 }
 
+# A second engine with DNS on, in a private mount namespace whose /etc/resolv.conf points at
+# e2e/mock_dns.py, so its lookups never leave the machine. The machine's resolv.conf and
+# port 53 elsewhere are untouched. Needs root or "sudo -n", for the namespace and so the mock
+# DNS server (run as this user, with only the capability to bind port 53) can listen on 53.
+test_dns_facts() {
+    log "DNS records in the facts sent to Jev (a second engine, with the mock DNS server)"
+    local as_root=()
+    if [[ $(id -u) -ne 0 ]]; then
+        if ! sudo -n true 2>/dev/null; then
+            skip "DNS records in the facts" "needs root or passwordless sudo for a private /etc/resolv.conf"
+            return
+        fi
+        as_root=(sudo -n)
+    fi
+    command -v unshare >/dev/null && command -v setpriv >/dev/null \
+        || { skip "DNS records in the facts" "needs unshare and setpriv (util-linux)"; return; }
+    local resolv_before
+    resolv_before=$(cat /etc/resolv.conf)
+    local as_me=(setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups)
+
+    printf 'nameserver %s\n' "$MOCK_DNS_IP" >"$WORK/resolv.conf"
+    sed -e "s#$WORK/cache.sqlite#$WORK/cache-dns.sqlite#" -e "s#$WORK/decisions.jsonl#$WORK/decisions-dns.jsonl#" \
+        -e '/^# No DNS/d' -e 's#^cname_lookup = false#cname_lookup = true#' "$WORK/engine.toml" >"$WORK/engine-dns.toml"
+    ENGINE_LOG=$WORK/engine-dns.log
+    DECISIONS=$WORK/decisions-dns.jsonl
+
+    start mock-dns "${as_root[@]}" "${as_me[@]}" --inh-caps=+net_bind_service --ambient-caps=+net_bind_service -- \
+        "$REPO/.venv/bin/python" "$REPO/e2e/mock_dns.py" --listen "$MOCK_DNS_IP:53"
+    for _ in $(seq 1 50); do grep -q listening "$WORK/mock-dns.log" && break; sleep 0.1; done
+    grep -q listening "$WORK/mock-dns.log" || die "the mock DNS server didn't start; see $WORK/mock-dns.log"
+    start engine-dns "${as_root[@]}" unshare -m sh -c 'mount --bind "$0" /etc/resolv.conf && exec "$@"' \
+        "$WORK/resolv.conf" "${as_me[@]}" -- env SENTRYPI_E2E_MOCK_KEY=mock-key-not-secret \
+        "$REPO/.venv/bin/sentrypi-decision-engine" serve --config "$WORK/engine-dns.toml"
+    wait_for engine-dns "$ENGINE/healthz"
+
+    local lists='" ".join(k + "=" + ",".join(d.get(k, ["missing"])) for k in ("a_records", "aaaa_records", "ns_records", "cname_chain"))'
+    check "a site with A and AAAA records is allowed" 200 "$(http_status http://records.e2e.test/)"
+    check "the decision log has its public addresses, sorted and without the private ones, and the domain's NS records" \
+        "a_records=11.22.33.44,11.22.33.45 aaaa_records=2a01:4f8::1 ns_records=ns1.e2e.test,ns2.e2e.test cname_chain=" \
+        "$(decision_facts records.e2e.test | json "$lists")"
+    check "Jev was sent the same facts" "$(decision_facts records.e2e.test)" "$(jev_sent records.e2e.test)"
+    check "a site behind a CNAME is allowed" 200 "$(connect_status alias.e2e.test:443)"
+    check "the decision log has its CNAME chain and the target's address" \
+        "a_records=11.22.33.46 aaaa_records= ns_records=ns1.e2e.test,ns2.e2e.test cname_chain=edge.e2e.test" \
+        "$(decision_facts alias.e2e.test | json "$lists")"
+    check "a name the resolver says doesn't exist is allowed" 200 "$(http_status http://nxdomain.e2e.test/)"
+    check "with no records for the name itself" "a_records= aaaa_records= ns_records=ns1.e2e.test,ns2.e2e.test cname_chain=" \
+        "$(decision_facts nxdomain.e2e.test | json "$lists")"
+    check "and Jev's answer, with no timeout warning, under its request ID" "jev" \
+        "$(engine_log "$(squid_req_id nxdomain.e2e.test)" | grep -oE '"event": "(jev|dns lookup timed out)"' | cut -d'"' -f4)"
+
+    check "a site whose DNS lookups go unanswered is still decided by Jev" 200 "$(http_status http://dnsdrop.e2e.test/)"
+    check_contains "within the budget" "jev:allow:" "$(squid_tag dnsdrop.e2e.test)"
+    local rid
+    rid=$(squid_req_id dnsdrop.e2e.test)
+    check "the engine logged a timeout warning for each unanswered lookup under its request ID" \
+        "warning dnsdrop.e2e.test A 0.3, warning dnsdrop.e2e.test AAAA 0.3, warning dnsdrop.e2e.test CNAME 0.3" \
+        "$(engine_log "$rid" | python3 -c 'import json,sys; print(", ".join(sorted(" ".join(map(str, [e["level"], e["domain"], e["rdtype"], e["timeout"]])) for e in map(json.loads, sys.stdin) if e["event"] == "dns lookup timed out")))')"
+    check "the decision log keeps the lookup that was answered" \
+        "a_records= aaaa_records= ns_records=ns1.e2e.test,ns2.e2e.test cname_chain=" \
+        "$(decision_facts dnsdrop.e2e.test | json "$lists")"
+    check "the machine's own resolv.conf is untouched" "$resolv_before" "$(cat /etc/resolv.conf)"
+}
+
 setup
 test_fresh_install
 test_squid_rules
 test_lists
 test_bare_ip
 test_jev
+test_lexical
 test_plain_http_urls
 test_cache
 test_fail_open
+test_dns_facts
 
 log ""
-log "e2e: $PASSED passed, $FAILED failed, $KNOWN known issue(s). Logs and configs: $WORK"
+log "e2e: $PASSED passed, $FAILED failed, $KNOWN known issue(s), $SKIPPED skipped. Logs and configs: $WORK"
 if ((FAILED)); then
     printf '  failed: %s\n' "${FAILURES[@]}"
-    for f in squid engine mock-jev; do
+    for f in squid engine engine-dns mock-jev mock-dns; do
         log "---- last lines of $f.log"
-        tail -15 "$WORK/$f.log"
+        tail -15 "$WORK/$f.log" 2>/dev/null
     done
     log "---- last lines of Squid's access.log"
     tail -15 "$WORK/log/access.log" 2>/dev/null
