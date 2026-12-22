@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from typing import Any, Protocol
 
 import dns.asyncresolver
+import dns.exception
 import dns.resolver
 import structlog
 
@@ -69,6 +70,9 @@ class Jev(Protocol):
 
 
 MAX_RECORDS = 4
+DNS_MISSES = (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.NoNameservers)
+# asyncio.timeout_at raises TimeoutError; dnspython's own lifetime raises dns.exception.Timeout.
+DNS_TIMEOUTS = (TimeoutError, dns.exception.Timeout)
 
 
 class Facts:
@@ -85,20 +89,26 @@ class Facts:
             self._resolver = dns.asyncresolver.Resolver()
         return self._resolver
 
+    def _lookup_failed(self, name: str, rdtype: str, error: Exception) -> None:
+        if isinstance(error, DNS_TIMEOUTS):
+            log.warning("dns lookup timed out", domain=name, rdtype=rdtype, timeout=self.cfg.dns_timeout)
+        elif not isinstance(error, DNS_MISSES):
+            log.debug("dns lookup failed", domain=name, rdtype=rdtype, error=type(error).__name__)
+
     async def cname_chain(self, name: str, deadline: float) -> list[str]:
         chain: list[str] = []
+        current = name
         try:
             async with asyncio.timeout_at(deadline):
-                current = name
                 for _ in range(8):
                     try:
                         ans = await self.resolver.resolve(current, "CNAME", lifetime=self.cfg.dns_timeout)
-                    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.NoNameservers):
+                    except DNS_MISSES:
                         break
                     current = ans[0].target.to_text().rstrip(".").lower()
                     chain.append(current)
-        except Exception:
-            pass
+        except Exception as e:
+            self._lookup_failed(current, "CNAME", e)
         return chain
 
     async def records(self, name: str, rdtype: str, deadline: float) -> list[str]:
@@ -111,7 +121,8 @@ class Facts:
             # Private addresses could be LAN devices, and Squid refuses them anyway.
             addresses = sorted(a for a in map(ipaddress.ip_address, values) if a.is_global)
             return [str(a) for a in addresses[:MAX_RECORDS]]
-        except Exception:
+        except Exception as e:
+            self._lookup_failed(name, rdtype, e)
             return []
 
     async def dns_facts(self, host: Host) -> dict[str, list[str]]:
@@ -123,6 +134,7 @@ class Facts:
             lookups |= {
                 "a_records": self.records(host.name, "A", deadline),
                 "aaaa_records": self.records(host.name, "AAAA", deadline),
+                # NS of the registrable domain only; delegated subdomains' own name servers are not looked up.
                 "ns_records": self.records(host.registrable, "NS", deadline),
             }
         return dict(zip(lookups, await asyncio.gather(*lookups.values())))

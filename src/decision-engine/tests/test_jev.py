@@ -7,6 +7,7 @@ import dns.rdata
 import dns.resolver
 import httpx2
 import pytest
+from structlog.testing import capture_logs
 
 from sentrypi_common.config import FactsConfig, parse
 from sentrypi_decision_engine.jev import QUESTIONS, Facts, TypeSafeJev, make_jev
@@ -163,6 +164,52 @@ async def test_one_failing_lookup_keeps_the_others(error):
     assert facts["aaaa_records"] == ["2606:4700:4700::1111"]
     assert facts["ns_records"] == ["ns1.dns.example", "ns2.dns.example"]
     assert facts["cname_chain"] == ["shop.cdn.example", "edge.cdn.example"]
+
+
+def _warnings(logs: list[dict]) -> list[dict]:
+    return [e for e in logs if e["log_level"] == "warning"]
+
+
+DNSPYTHON_TIMEOUTS = [dns.resolver.LifetimeTimeout(timeout=0.1, errors={}), dns.exception.Timeout(timeout=0.1)]
+
+
+@pytest.mark.parametrize("timeout", [*DNSPYTHON_TIMEOUTS, 5.0])
+@pytest.mark.parametrize("key", [("www.shop.example", "A"), ("www.shop.example", "AAAA"), ("shop.example", "NS")])
+async def test_record_timeout_logs_a_warning(key, timeout):
+    with capture_logs() as logs:
+        facts = await _facts(DNS | {key: timeout}, dns_timeout=0.1).build(normalise("www.shop.example"))
+    assert _warnings(logs) == [{"event": "dns lookup timed out", "log_level": "warning",
+                                "domain": key[0], "rdtype": key[1], "timeout": 0.1}]
+    assert facts[f"{key[1].lower()}_records"] == []
+    assert facts["cname_chain"] == ["shop.cdn.example", "edge.cdn.example"]
+
+
+@pytest.mark.parametrize("timeout", [*DNSPYTHON_TIMEOUTS, 5.0])
+async def test_a_cname_timeout_logs_a_warning_naming_the_hop_and_keeps_the_partial_chain(timeout):
+    with capture_logs() as logs:
+        facts = await _facts(DNS | {("edge.cdn.example", "CNAME"): timeout}, dns_timeout=0.1).build(
+            normalise("www.shop.example"))
+    assert _warnings(logs) == [{"event": "dns lookup timed out", "log_level": "warning",
+                                "domain": "edge.cdn.example", "rdtype": "CNAME", "timeout": 0.1}]
+    assert facts["cname_chain"] == ["shop.cdn.example", "edge.cdn.example"]
+    assert facts["a_records"] == ["8.8.4.4", "8.8.8.8", "93.184.215.14"]
+
+
+@pytest.mark.parametrize("miss", [dns.resolver.NXDOMAIN(), dns.resolver.NoAnswer(), dns.resolver.NoNameservers()])
+async def test_dns_misses_log_nothing(miss):
+    with capture_logs() as logs:
+        facts = await _facts({k: miss for k in DNS}).build(normalise("www.shop.example"))
+    assert logs == []
+    assert [facts[k] for k in ("cname_chain", "a_records", "aaaa_records", "ns_records")] == [[], [], [], []]
+
+
+@pytest.mark.parametrize("error", [dns.exception.DNSException(), RuntimeError("bug")])
+async def test_unexpected_lookup_errors_log_at_debug(error):
+    with capture_logs() as logs:
+        facts = await _facts(DNS | {("shop.example", "NS"): error}).build(normalise("www.shop.example"))
+    assert logs == [{"event": "dns lookup failed", "log_level": "debug",
+                     "domain": "shop.example", "rdtype": "NS", "error": type(error).__name__}]
+    assert facts["ns_records"] == []
 
 
 async def test_nxdomain_everywhere_gives_empty_lists():

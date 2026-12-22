@@ -396,11 +396,11 @@ Phase one sends Jev only what's free to know without decrypting anything: the ho
 | `domain_digit_ratio` | float, 2 places | Share of the domain's characters that are digits (`paypa1`) |
 | `domain_hyphens` | int | Hyphens in the domain (`secure-login-verify`) |
 
-**DNS records** come from lookups that run at the same time, all within `[facts] dns_timeout` (0.3 s) of the moment they start, inside the 0.8 s budget. Each lookup gives up on its own at that deadline, so a slow or failing one leaves an empty list and never costs the others their answers or fails the request:
+**DNS records** come from lookups that run at the same time, all within `[facts] dns_timeout` (0.3 s) of the moment they start, inside the 0.8 s budget. Each lookup gives up on its own at that deadline, so a slow or failing one leaves an empty list and never costs the others their answers or fails the request. A lookup that times out, whether at that deadline or at dnspython's own lifetime, logs a `dns lookup timed out` warning with the queried `domain`, `rdtype` and `timeout`; ordinary misses (NXDOMAIN, no answer, no name servers) log nothing, and any other error logs `dns lookup failed` at debug:
 
 - `cname_chain`: the host's CNAME chain, up to 8 hops; a chain cut short by the deadline keeps the hops found.
 - `a_records` and `aaaa_records`: the host's addresses (following any CNAME), public addresses only, because a private one could be a device on the LAN and Squid refuses private destinations anyway.
-- `ns_records`: the name servers of the registrable domain, where the zone's NS records normally live; a host like `www.example.com` usually has none of its own.
+- `ns_records`: the name servers of the registrable domain, where the zone's NS records normally live; a host like `www.example.com` usually has none of its own. SentryPi deliberately doesn't look up NS for a delegated subdomain, one served by its own name servers.
 
 Lists are lower-case, without trailing dots, de-duplicated, sorted (addresses numerically) and capped at 4 entries, so an answer is deterministic and small. `cname_lookup = false` turns off every lookup and leaves `cname_chain` empty; `dns_records = false` keeps the CNAME chain and drops the three record lists from the facts, rather than sending empty lists Jev might read as a dead domain.
 
